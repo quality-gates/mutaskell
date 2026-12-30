@@ -51,7 +51,7 @@ module Test.Mutaskell.Interpreter.ReusedSession
 
 import Control.Concurrent (forkIO, killThread)
 import Control.Concurrent.MVar
-import Control.Exception (IOException, SomeException (..), bracket, mask, try)
+import Control.Exception (IOException, SomeException (..), bracket, finally, mask, try)
 import Control.Monad (when)
 import Control.Monad.Trans (liftIO)
 import Data.IORef
@@ -417,12 +417,13 @@ evalMutantWithPolicy mtimeout doDelete mutantDir pkgEnv extraArgs policy tests m
 
     say mutantFile
 
-    createDirectoryIfMissing True (parentDir mutantFile)
-    writeResult <- try (writeFile mutantFile (_mutant mutant)) :: IO (Either IOException ())
-    (stats, result) <- case writeResult of
-        Left err -> return (emptyStats, [Io{_io = Left (I.UnknownError ("write error: " ++ show err)), _ioLog = ""}])
-        Right () -> evalOrderedTests mtimeout extraArgs mutantFile logF pkgEnv policy tests
-    when doDelete $ do
-        _ <- try (removeDirectoryRecursive hashDir) :: IO (Either IOException ())
-        return ()
-    return (stats, result)
+    let runMutant = do
+            createDirectoryIfMissing True (parentDir mutantFile)
+            writeResult <- try (writeFile mutantFile (_mutant mutant)) :: IO (Either IOException ())
+            case writeResult of
+                Left err -> return (emptyStats, [Io{_io = Left (I.UnknownError ("write error: " ++ show err)), _ioLog = ""}])
+                Right () -> evalOrderedTests mtimeout extraArgs mutantFile logF pkgEnv policy tests
+        cleanupHashDir = when doDelete $ do
+            _ <- try (removeDirectoryRecursive hashDir) :: IO (Either IOException ())
+            return ()
+    runMutant `finally` cleanupHashDir

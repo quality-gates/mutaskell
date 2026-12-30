@@ -18,7 +18,7 @@ module App.Worker
 
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar)
 import Control.Concurrent.QSem (newQSem, waitQSem, signalQSem)
-import Control.Exception (IOException, try)
+import Control.Exception (IOException, finally, try)
 import Control.Monad (forM, when)
 import Data.Aeson (encode, decode, eitherDecode, object, (.=), withObject, (.:), (.:?), Value)
 import Data.Aeson.Types (parseEither, parseMaybe, Parser, (.!=))
@@ -70,24 +70,24 @@ evalOneWorker exe tmpDir wbase mutant = do
       resultFile = tmpDir ++ "/mucheck-worker-" ++ mid ++ ".txt"
       childArgs  = [ wbTarget wbase, "--run-mutant-workload", wlFile
                    , "--worker-output", resultFile ]
-  eWrite <- try (BL.writeFile wlFile (encodeWorkload (mutantWorkload wbase mutant)))
-              :: IO (Either IOException ())
-  case eWrite of
-    Left ioerr -> return $ MSumError mutant ("worker: workload write error: " ++ show ioerr) []
-    Right () -> do
-      (_, _, _, ph) <- createProcess (proc exe childArgs)
-      ec <- waitForProcess ph
-      removeQuiet wlFile
-      case ec of
-        ExitSuccess -> do
-          eContent <- try (BS.readFile resultFile) :: IO (Either IOException BS.ByteString)
-          removeQuiet resultFile
-          case eContent of
-            Left  ioerr ->
-              return $ MSumError mutant ("worker: read error: " ++ show (ioerr :: IOException)) []
-            Right content -> return $ workerDeserialize mutant (BL.fromStrict content)
-        ExitFailure code ->
-          return $ MSumError mutant ("worker: subprocess exited with code " ++ show code) []
+      runWorker = do
+        eWrite <- try (BL.writeFile wlFile (encodeWorkload (mutantWorkload wbase mutant)))
+                    :: IO (Either IOException ())
+        case eWrite of
+          Left ioerr -> return $ MSumError mutant ("worker: workload write error: " ++ show ioerr) []
+          Right () -> do
+            (_, _, _, ph) <- createProcess (proc exe childArgs)
+            ec <- waitForProcess ph
+            case ec of
+              ExitSuccess -> do
+                eContent <- try (BS.readFile resultFile) :: IO (Either IOException BS.ByteString)
+                case eContent of
+                  Left  ioerr ->
+                    return $ MSumError mutant ("worker: read error: " ++ show (ioerr :: IOException)) []
+                  Right content -> return $ workerDeserialize mutant (BL.fromStrict content)
+              ExitFailure code ->
+                return $ MSumError mutant ("worker: subprocess exited with code " ++ show code) []
+  runWorker `finally` (removeQuiet wlFile >> removeQuiet resultFile)
 
 -- | Remove a file, swallowing IO errors. Cleanup is best-effort: a failed
 -- unlink must not replace the worker's real result with an error.

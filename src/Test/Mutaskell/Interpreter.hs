@@ -17,7 +17,7 @@ module Test.Mutaskell.Interpreter
     , parentDir
     ) where
 
-import Control.Exception (IOException, try)
+import Control.Exception (IOException, finally, try)
 import Control.Monad (when)
 import Control.Monad.Trans (liftIO)
 import Data.Char (isAlphaNum)
@@ -222,15 +222,16 @@ evalMutantWithPkgEnv pkgEnvArgs mtimeout doDelete mutantDir extraArgs tests muta
 
     say mutantFile
 
-    createDirectoryIfMissing True (parentDir mutantFile)
-    writeResult <- try (writeFile mutantFile _mutant) :: IO (Either IOException ())
-    result <- case writeResult of
-        Left err -> return [Io{_io = Left (I.UnknownError ("write error: " ++ show err)), _ioLog = ""}]
-        Right () -> stopFast (evalTestWithPkgEnv pkgEnvArgs mtimeout extraArgs mutantFile logF) tests
-    when doDelete $ do
-        _ <- try (removeDirectoryRecursive hashDir) :: IO (Either IOException ())
-        return ()
-    return result
+    let runMutant = do
+            createDirectoryIfMissing True (parentDir mutantFile)
+            writeResult <- try (writeFile mutantFile _mutant) :: IO (Either IOException ())
+            case writeResult of
+                Left err -> return [Io{_io = Left (I.UnknownError ("write error: " ++ show err)), _ioLog = ""}]
+                Right () -> stopFast (evalTestWithPkgEnv pkgEnvArgs mtimeout extraArgs mutantFile logF) tests
+        cleanupHashDir = when doDelete $ do
+            _ <- try (removeDirectoryRecursive hashDir) :: IO (Either IOException ())
+            return ()
+    runMutant `finally` cleanupHashDir
 
 {- | Stop mutant runs at the first sign of problems (invalid mutants or test
 failure).

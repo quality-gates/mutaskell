@@ -25,7 +25,7 @@ import System.Directory
     )
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>), takeDirectory)
-import System.IO.Temp (emptySystemTempFile, withSystemTempDirectory)
+import System.IO.Temp (withSystemTempDirectory)
 import System.Process (callProcess, readProcessWithExitCode)
 import Test.Hspec
 
@@ -716,12 +716,13 @@ spec = describe "runProject (serial)" $ do
                 res `shouldBe` Nothing
 
     describe "restrictToShard" $
-        it "keeps the shard's files in discovery order, ignoring shard order" $ do
-            listF <- emptySystemTempFile "mutaskell-shard"
-            writeFile listF "src/B.hs\nsrc/A.hs\nunheard/of.hs\n"
-            got <- restrictToShard defaultOpts { optOnlyFiles = Just listF }
-                       ["src/A.hs", "src/B.hs", "src/C.hs"]
-            got `shouldBe` ["src/A.hs", "src/B.hs"]
+        it "keeps the shard's files in discovery order, ignoring shard order" $
+            withSystemTempDirectory "mutaskell-shard" $ \dir -> do
+                let listF = dir </> "shard"
+                writeFile listF "src/B.hs\nsrc/A.hs\nunheard/of.hs\n"
+                got <- restrictToShard defaultOpts { optOnlyFiles = Just listF }
+                           ["src/A.hs", "src/B.hs", "src/C.hs"]
+                got `shouldBe` ["src/A.hs", "src/B.hs"]
 
     describe "distribute" $ do
         it "keeps every file exactly once, round-robin, in file order" $ do
