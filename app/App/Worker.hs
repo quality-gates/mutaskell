@@ -36,7 +36,7 @@ import System.IO (Handle, IOMode(ReadMode), hClose, hFlush, hGetLine, hPutStrLn,
 import System.IO.Error (tryIOError)
 import System.IO.Temp (createTempDirectory)
 import System.Posix.IO (FdOption(CloseOnExec), dup, fdToHandle, setFdOption, stdInput, stdOutput)
-import System.Posix.Signals (sigKILL, signalProcess)
+import System.Posix.Signals (sigKILL, signalProcessGroup)
 import System.Process (CreateProcess(..), ProcessHandle, StdStream(..), createProcess, getPid, proc, waitForProcess)
 import Trace.Hpc.Util (fromHpcPos)
 
@@ -55,13 +55,13 @@ spawnWorker dir command = do
   environ <- getEnvironment
   createProcess command
     { env = Just (("TMPDIR", dir) : filter ((/= "TMPDIR") . fst) environ)
-    , close_fds = True }
+    , close_fds = True, create_group = True }
 
 -- Tests can catch SIGTERM. Stop the child before flushing or closing its pipes.
 reapWorker :: Child -> IO ()
 reapWorker (hin, hout, _, ph) = uninterruptibleMask_ $ do
   pid <- getPid ph
-  forM_ pid $ \p -> void (tryIOError (signalProcess sigKILL p))
+  forM_ pid $ \p -> void (tryIOError (signalProcessGroup sigKILL p))
   void (waitForProcess ph)
   forM_ [hin, hout] $ mapM_ (tryIOError . hClose)
 

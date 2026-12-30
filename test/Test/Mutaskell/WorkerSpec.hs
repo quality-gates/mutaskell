@@ -22,7 +22,7 @@ import System.Directory
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode(..))
 import System.IO.Temp (withSystemTempDirectory)
-import System.IO.Error (isDoesNotExistError)
+import System.IO.Error (isDoesNotExistError, tryIOError)
 import System.Posix.Signals (nullSignal, signalProcess)
 import System.Process (readProcessWithExitCode)
 import Test.Hspec
@@ -353,7 +353,8 @@ spec = describe "worker workload transport" $ do
                         , "test_sortEmpty = unsafePerformIO $ do"
                         , "  pid <- getProcessID"
                         , "  tmp <- getTemporaryDirectory"
-                        , "  writeFile " ++ show (dir ++ "/info") ++ " (show (pid,tmp))"
+                        , "  child <- forkProcess (executeFile \"/bin/sleep\" False [\"25\"] Nothing)"
+                        , "  writeFile " ++ show (dir ++ "/info") ++ " (show (pid,child,tmp))"
                         , "  writeFile " ++ show marker ++ " \"\""
                         , "  threadDelay 25000000"
                         , "  pure AssertSuccess" ] }
@@ -362,10 +363,15 @@ spec = describe "worker workload transport" $ do
                     (runWithWorkerExecutable exe 1 poolBase [crashingMutant, slow] (const (pure ())))
                     (putMVar done)
                 timeout 60000000 waitForChild `shouldReturn` Just ()
-                (pid, tmp) <- read <$> readFile (dir ++ "/info")
+                (pid, child, tmp) <- read <$> readFile (dir ++ "/info")
                 timeout 5000000 (killThread tid >> takeMVar done >> pure ()) `shouldReturn` Just ()
                 tmp `shouldStartWith` (root ++ "/")
                 signalProcess nullSignal pid `shouldThrow` isDoesNotExistError
+                let awaitExit = tryIOError (signalProcess nullSignal child) >>= \result ->
+                        case result of
+                            Left err -> return (isDoesNotExistError err)
+                            Right () -> threadDelay 10000 >> awaitExit
+                timeout 5000000 awaitExit `shouldReturn` Just True
                 doesDirectoryExist tmp `shouldReturn` False
 
         it "cancels and joins a worker during a blocked callback" $

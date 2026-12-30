@@ -33,7 +33,7 @@
 -- asserted in every other case.
 module Test.Mutaskell.ReusedSessionSpec (main, spec) where
 
-import Control.Exception (SomeException, evaluate, try)
+import Control.Exception (AsyncException(UserInterrupt), SomeException, evaluate, throw, try)
 import Data.Typeable (Typeable)
 import Data.List (isPrefixOf)
 import qualified Language.Haskell.Interpreter as I
@@ -49,7 +49,7 @@ import Test.Mutaskell.Interpreter (MutantSummary (..), evalMutant, mutantPaths, 
 import Test.Mutaskell.Interpreter.ReusedSession
 import Test.Mutaskell.TestAdapter
 import Test.Mutaskell.Config (MuVar (..))
-import Test.Mutaskell.TestAdapter.AssertCheck (AssertStatus (..))
+import Test.Mutaskell.TestAdapter.AssertCheck (AssertStatus (..), assertCheckResult)
 import Test.Mutaskell.TestAdapter.AssertCheckAdapter (AssertCheckRun (..))
 import Trace.Hpc.Util (toHpcPos)
 
@@ -378,6 +378,9 @@ expectFreshParity adapter tests mutant prod (stats, fresh) = do
 
 spec :: Spec
 spec = describe "ReusedSession" $ do
+    it "propagates cancellation instead of counting it as a failed assertion" $
+        assertCheckResult (throw UserInterrupt) `shouldThrow` (== UserInterrupt)
+
 
     describe "run-scoped package-environment cache" $
         it "returns the environment file of the current directory when present" $ do

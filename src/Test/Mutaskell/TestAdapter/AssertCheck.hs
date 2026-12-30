@@ -2,6 +2,7 @@
 module Test.Mutaskell.TestAdapter.AssertCheck where
 
 import Control.Exception
+import System.Timeout (Timeout)
 
 -- | Result of an assertion check
 data AssertStatus
@@ -25,6 +26,7 @@ assertCheckResult fn = withCheck $ case fn of
         putStrLn "Failed"
         return AssertFailure
   where
-    withCheck f = catch f $ \e -> do
-        print (e :: SomeException)
-        return AssertFailure
+    withCheck f = catch f $ \e ->
+        case (fromException e :: Maybe SomeAsyncException, fromException e :: Maybe Timeout) of
+            (Just _, Nothing) -> throwIO e
+            _ -> print e >> return AssertFailure
