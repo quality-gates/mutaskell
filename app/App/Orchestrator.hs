@@ -104,6 +104,9 @@ runOrchestrator opts = do
         mtimeout = fmap (* 1000000) (optTimeout opts)
 
     createDirectoryIfMissing True stateDir
+    -- Every run starts from an empty survivor report, even one that exits
+    -- before evaluating any mutant (baseline failure, no mutants).
+    writeFile (stateDir ++ "/survivors.txt") ""
 
     -- Strict read: we are about to overwrite this file repeatedly, so we must
     -- not hold a lazy read handle open against it.

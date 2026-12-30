@@ -126,6 +126,7 @@ runSerial opts = do
     root <- maybe (noProjectRootFound scope) return =<< findProjectRoot scope
     setCurrentDirectory root
     createDirectoryIfMissing True stateDir
+    resetSurvivors
     (buildCmd, detectedTestCmd) <- detectCommands opts
     let testCmd = appendTestArgs detectedTestCmd (optTestArgs opts)
         mtimeout = fmap (* 1000000) (optTimeout opts)
@@ -180,7 +181,6 @@ runSerial opts = do
             -- Each file's evaluation restores the original after every mutant and in a
             -- `finally`, so an interrupt cannot leave mutated source behind (AC 6).
             -- Between files no file is in a mutated state, so no extra guard is needed.
-            resetSurvivors
             (completedAll, msum) <- walk opts buildCmd testCmd mtimeout deadline coverage budgetRef pending
 
             putStrLn ""
@@ -415,6 +415,7 @@ runParallel opts = do
     root <- maybe (noProjectRootFound scope) return =<< findProjectRoot scope
     setCurrentDirectory root
     createDirectoryIfMissing True stateDir
+    resetSurvivors
     let relScope = normalise (makeRelative root scope)
     allFiles <- discoverSources opts { optFile = relScope }
     diffFiles <- filterDiff opts allFiles
@@ -438,7 +439,6 @@ runParallel opts = do
             putStrLn $ "  root:  " ++ root
             putStrLn $ "Discovered " ++ show (length diffFiles)
                 ++ " source file(s); sharding across workers.\n"
-            resetSurvivors
             -- Shard copies live under a per-invocation directory, so
             -- concurrent invocations never share (or delete) each other's
             -- checkouts. The whole directory is removed on every exit path.

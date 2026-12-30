@@ -369,11 +369,15 @@ spec = describe "runProject (serial)" $ do
             makeProject root 3
             createDirectoryIfMissing True (root </> stateDir)
             writeFile (root </> stateDir </> "progress") "M1.hs\nM2.hs\nM3.hs\n"
+            writeFile (root </> stateDir </> "survivors.txt") "stale survivor\n"
             let resF = root </> "result.txt"
                 opts = (projectOpts root resF) { optMinMsi = Just 50 }
             (_, out) <- catchOutputStr (runProjectRestoring opts)
             out `shouldSatisfy` ("All 3 discovered file(s) already done (per .mutaskell/progress). Nothing to do." `isInfixOf`)
             out `shouldNotSatisfy` ("==== Project mutation summary ====" `isInfixOf`)
+            -- The early exit still starts from an empty report.
+            survivors <- strictRead (root </> stateDir </> "survivors.txt")
+            survivors `shouldBe` ""
 
     it "reports surviving mutants and fails under --fail-on-escaped" $
         withSystemTempDirectory "mutaskell-proj" $ \root -> do
