@@ -44,8 +44,8 @@ module App.Project
     , firstDiff
     ) where
 
-import Control.Exception (SomeException, evaluate, finally, try)
-import Control.Monad (filterM, foldM, forM, unless, when)
+import Control.Exception (SomeException, evaluate, finally, throwIO, try)
+import Control.Monad (filterM, foldM, forM, forM_, unless, when)
 import Data.Char (toLower)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import qualified Data.IntMap.Strict as IntMap
@@ -71,7 +71,7 @@ import System.Environment (getExecutablePath)
 import System.Exit (ExitCode (..), exitSuccess, exitWith)
 import System.FilePath (makeRelative, takeDirectory, takeExtension, takeFileName, (</>))
 import System.IO (hPutStrLn, readFile', stderr)
-import System.Process (callProcess, createProcess, proc, waitForProcess)
+import System.Process (ProcessHandle, callProcess, createProcess, proc, terminateProcess, waitForProcess)
 
 import App.Exit (applyExitPolicy)
 import App.Filter (checkGitDiff, prepareOperatorFilter)
@@ -439,15 +439,24 @@ runParallel opts = do
                 ++ " source file(s); sharding across workers.\n"
             resetSurvivors
             let perJobMax = fmap (\m -> max 1 (m `div` length shards)) (optMaxMutants opts)
-            jobs <- forM (zip [1 :: Int ..] shards) $ \(i, shard) -> do
-                let wdir  = tmp </> ("mutaskell-job-" ++ show i)
-                    listF = wdir ++ ".files"
-                    resF  = wdir ++ ".result"
+                shardPaths = [ let d = tmp </> ("mutaskell-job-" ++ show i)
+                               in (d, d ++ ".files", d ++ ".result")
+                             | i <- [1 :: Int .. length shards] ]
+                cleanupPaths = mapM_ removeIfExists [p | (w, l, r) <- shardPaths, p <- [w, l, r]]
+            spawnedRef <- newIORef []
+            let reapSpawned = do
+                    phs <- readIORef spawnedRef
+                    forM_ phs $ \ph -> do
+                        _ <- try (terminateProcess ph) :: IO (Either SomeException ())
+                        _ <- try (waitForProcess ph) :: IO (Either SomeException ExitCode)
+                        return ()
+            eJobs <- try (forM (zip shardPaths shards) $ \((wdir, listF, resF), shard) -> do
                 removeIfExists wdir
                 -- Exclude build state and, crucially, .ghc.environment.* /
                 -- cabal.project.local: those bake in absolute paths to the
                 -- ORIGINAL repo's dist-newstyle and would misdirect the worker's
                 -- toolchain (and any hint-based tests) to the wrong build.
+                -- (.git, dist-newstyle and .mutaskell are already excluded above.)
                 callProcess "rsync"
                     [ "-a", "--delete"
                     , "--exclude", ".git", "--exclude", "dist-newstyle"
@@ -458,14 +467,25 @@ runParallel opts = do
                 let args = [ wdir, "--jobs", "1", "--only-files", listF
                            , "--result-out", resF ] ++ passThrough opts perJobMax
                 (_, _, _, ph) <- createProcess (proc self args)
-                return (ph, resF, wdir, listF)
-            outcomes <- forM (zip [1 :: Int ..] jobs) $ \(i, (ph, resF, wdir, listF)) -> do
-                ec <- waitForProcess ph
-                t  <- readResult resF
-                mergeSurvivors wdir
-                mergeProgress wdir
-                mapM_ removeIfExists [wdir, listF, resF]
-                return (i, ec, t)
+                modifyIORef' spawnedRef (ph :)
+                return (ph, resF, wdir, listF)) :: IO (Either SomeException [(ProcessHandle, FilePath, FilePath, FilePath)])
+            jobs <- case eJobs of
+                -- A spawn failure must not strand earlier shards' copies or workers.
+                Left ex -> reapSpawned >> cleanupPaths >> throwIO ex
+                Right js -> return js
+            eOutcomes <- try (forM (zip [1 :: Int ..] jobs) $ \(i, (ph, resF, wdir, listF)) -> do
+                (ec, t) <- (do
+                    ec <- waitForProcess ph
+                    t  <- readResult resF
+                    mergeSurvivors wdir
+                    mergeProgress wdir
+                    return (ec, t))
+                    -- Removed even when the worker failed or collection throws.
+                    `finally` mapM_ removeIfExists [wdir, listF, resF]
+                return (i, ec, t)) :: IO (Either SomeException [(Int, ExitCode, (Int, Int, Int, Int))])
+            outcomes <- case eOutcomes of
+                Left ex -> reapSpawned >> cleanupPaths >> throwIO ex
+                Right os -> return os
             let failed   = [i | (i, ec, _) <- outcomes, ec /= ExitSuccess]
                 tallies  = [t | (_, _, t) <- outcomes]
                 (k, a, s, tot) = foldr add4 (0, 0, 0, 0) tallies
