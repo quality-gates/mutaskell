@@ -3,7 +3,8 @@
 -- the parent's already-selected mutant without regenerating candidates.
 module Test.Mutaskell.WorkerSpec where
 
-import Control.Exception (bracket_)
+import Control.Concurrent (forkFinally, killThread, newEmptyMVar, putMVar, takeMVar, threadDelay)
+import Control.Exception (bracket_, finally)
 import Control.Monad (filterM, forM, unless)
 import Data.Time.Clock (diffUTCTime, getCurrentTime)
 import System.Timeout (timeout)
@@ -17,10 +18,12 @@ import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString.Lazy as BL
 import System.Directory
-    (doesDirectoryExist, doesFileExist, getCurrentDirectory, getModificationTime, listDirectory)
+    (doesDirectoryExist, doesFileExist, getCurrentDirectory, getModificationTime, getTemporaryDirectory, listDirectory)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode(..))
 import System.IO.Temp (withSystemTempDirectory)
+import System.IO.Error (isDoesNotExistError)
+import System.Posix.Signals (nullSignal, signalProcess)
 import System.Process (readProcessWithExitCode)
 import Test.Hspec
 
@@ -30,8 +33,10 @@ import App.Worker
     , decodeWorkload
     , decodeWorkloadFile
     , encodeWorkload
+    , evalOneWorker
     , evalWorkload
     , mutantWorkload
+    , runWithWorkerExecutable
     , runWorkloadMode
     , workerDeserialize
     )
@@ -301,7 +306,91 @@ spec = describe "worker workload transport" $ do
                     (kept ++ "/" ++ hash (_mutant (wMutant wl)) ++ "/Examples/AssertCheckTest.hs")
                 exists `shouldBe` True
 
+    describe "persistent pool" $ do
+        it "classifies each request when the worker cannot start" $
+            withSystemTempDirectory "mucheck-no-worker" $ \tmp -> withEnv "TMPDIR" tmp $ do
+                Just (_, results) <- timeout 5000000 $
+                    runWithWorkerExecutable (tmp ++ "/missing") 1 poolBase [mutant, mutant] (const (pure ()))
+                length results `shouldBe` 2
+                mapM_ (assertTag "error") results
+                listDirectory tmp `shouldReturn` []
+
+        it "handles duplicate requests, control characters in paths and test I/O" $
+            withPool "\tspace \n" $ \exe -> withEnv "MuDEBUG" "1" $ do
+                let noisy = poolBase { wbTests =
+                        ["do { eof <- isEOF; putStr \"partial\"; return (assertCheck eof) }"] }
+                    source = mutant { _mutant = unlines
+                        [ "module Examples.AssertCheckTest where"
+                        , "import System.IO"
+                        , "import Test.Mutaskell.TestAdapter.AssertCheck" ] }
+                Just (_, results) <- timeout 60000000 $
+                    runWithWorkerExecutable exe 1 noisy [source, source] (\_ -> fail "callback")
+                length results `shouldBe` 2
+                mapM_ (assertTag "alive") results
+
+        it "replaces a dead child and preserves the next result" $
+            withPool "" $ \exe -> do
+                wl <- killedWorkload
+                Just (_, [first, second]) <- timeout 60000000 $
+                    runWithWorkerExecutable exe 1 poolBase [crashingMutant, wMutant wl] (const (pure ()))
+                assertTag "error" first
+                assertTag "killed" second
+
+        it "reaps a replacement during evaluation before deleting its private files" $
+            withSystemTempDirectory "mucheck-witness" $ \dir -> withPool "" $ \exe -> do
+                root <- getTemporaryDirectory
+                let marker = dir ++ "/started"
+                    waitForChild = do
+                        ready <- doesFileExist marker
+                        unless ready (threadDelay 10000 >> waitForChild)
+                    slow = mutant { _mutant = unlines
+                        [ "module Examples.AssertCheckTest where"
+                        , "import Control.Concurrent"
+                        , "import System.Directory"
+                        , "import System.IO.Unsafe"
+                        , "import System.Posix.Process"
+                        , "import Test.Mutaskell.TestAdapter.AssertCheck"
+                        , "test_sortEmpty = unsafePerformIO $ do"
+                        , "  pid <- getProcessID"
+                        , "  tmp <- getTemporaryDirectory"
+                        , "  writeFile " ++ show (dir ++ "/info") ++ " (show (pid,tmp))"
+                        , "  writeFile " ++ show marker ++ " \"\""
+                        , "  threadDelay 25000000"
+                        , "  pure AssertSuccess" ] }
+                done <- newEmptyMVar
+                tid <- forkFinally
+                    (runWithWorkerExecutable exe 1 poolBase [crashingMutant, slow] (const (pure ())))
+                    (putMVar done)
+                timeout 60000000 waitForChild `shouldReturn` Just ()
+                (pid, tmp) <- read <$> readFile (dir ++ "/info")
+                timeout 5000000 (killThread tid >> takeMVar done >> pure ()) `shouldReturn` Just ()
+                tmp `shouldStartWith` (root ++ "/")
+                signalProcess nullSignal pid `shouldThrow` isDoesNotExistError
+                doesDirectoryExist tmp `shouldReturn` False
+
+        it "cancels and joins a worker during a blocked callback" $
+            withPool "" $ \exe -> do
+                entered <- newEmptyMVar
+                blocked <- newEmptyMVar
+                stopped <- newEmptyMVar
+                done <- newEmptyMVar
+                let callback _ = (putMVar entered () >> takeMVar blocked)
+                                   `finally` putMVar stopped ()
+                tid <- forkFinally (runWithWorkerExecutable exe 1 poolBase [mutant] callback)
+                                   (putMVar done)
+                timeout 60000000 (takeMVar entered) `shouldReturn` Just ()
+                timeout 5000000 (killThread tid >> takeMVar done >> takeMVar stopped)
+                    `shouldReturn` Just ()
+
     describe "worker subprocess" $ do
+        it "cleans up after a single worker exits during evaluation" $
+            withPool "" $ \exe -> do
+                root <- getTemporaryDirectory
+                Just result <- timeout 60000000 (evalOneWorker exe root poolBase crashingMutant)
+                case result of
+                    MSumError _ err _ -> err `shouldContain` "exited with code 9"
+                    _ -> expectationFailure "expected child exit failure"
+
         it "links the mutaskell executable against the threaded runtime" $ do
             -- runWithWorkers fans out via forkIO and waits on each child with
             -- waitForProcess. On the non-threaded RTS that wait blocks the
@@ -402,6 +491,29 @@ jsonKey k v = case parseMaybe (withObject "summary" (.: Key.fromString k)) v of
     Just n  -> return n
     Nothing -> fail ("missing key in JSON summary: " ++ k)
 
--- | Run an action with an environment variable set, then unset it.
+-- | Restore the original environment after the action.
 withEnv :: String -> String -> IO a -> IO a
-withEnv name val = bracket_ (setEnv name val) (unsetEnv name)
+withEnv name val action = do
+    old <- lookupEnv name
+    bracket_ (setEnv name val) (maybe (unsetEnv name) (setEnv name) old) action
+
+poolBase :: WorkloadBase
+poolBase = base { wbTests = take 1 testStrings, wbTimeout = Just 30000000 }
+
+crashingMutant :: Mutant
+crashingMutant = mutant { _mutant = unlines
+    [ "module Examples.AssertCheckTest where"
+    , "import System.Exit"
+    , "import System.IO.Unsafe"
+    , "import System.Posix.Process"
+    , "import Test.Mutaskell.TestAdapter.AssertCheck"
+    , "test_sortEmpty = unsafePerformIO (exitImmediately (ExitFailure 9))" ] }
+
+withPool :: String -> (FilePath -> IO ()) -> IO ()
+withPool suffix action = do
+    bin <- findMucheckBin
+    case bin of
+        Nothing -> pendingWith "build the mutaskell executable first"
+        Just exe -> withSystemTempDirectory ("mucheck-pool-spec" ++ suffix) $ \tmp -> do
+            withEnv "TMPDIR" tmp (action exe)
+            listDirectory tmp `shouldReturn` []

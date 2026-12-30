@@ -4,6 +4,7 @@
 -- hint is not thread-safe; each worker is a separate process.
 module App.Worker
   ( runWithWorkers
+  , runWithWorkerExecutable
   , evalOneWorker
   , workerSerialize
   , workerDeserialize
@@ -18,23 +19,25 @@ module App.Worker
   , runWorkloadLoopMode
   ) where
 
-import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar)
-import Control.Concurrent.MVar (modifyMVar, modifyMVar_, newMVar)
-import Control.Concurrent.QSem (newQSem, waitQSem, signalQSem)
-import Control.Exception (IOException, SomeException, bracket_, finally, try)
-import Control.Monad (forM, forM_, unless, when)
+import Control.Concurrent (forkIOWithUnmask, killThread, newEmptyMVar, newMVar, putMVar, readMVar, withMVar)
+import Control.Exception (IOException, SomeAsyncException, SomeException, bracket, finally, fromException, throwIO, try, tryJust, uninterruptibleMask_)
+import Control.Monad (forM, forM_, unless, void, when)
 import Data.Aeson (encode, decode, eitherDecode, object, (.=), withObject, (.:), (.:?), Value)
 import Data.Aeson.Types (parseEither, parseMaybe, Parser, (.!=))
-import qualified Data.ByteString as BS
+import qualified Data.ByteString.Char8 as BS
 import qualified Data.ByteString.Lazy as BL
-import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
+import Data.IORef (atomicModifyIORef', newIORef)
+import GHC.IO.Handle (hDuplicateTo)
 import System.Directory (getTemporaryDirectory, removeDirectoryRecursive, removeFile)
-import System.Environment (getExecutablePath)
+import System.Environment (getEnvironment, getExecutablePath)
 import System.Exit (ExitCode(..))
 import System.FilePath ((</>))
-import System.IO (BufferMode(..), Handle, hClose, hFlush, hGetLine, hPutStrLn, hSetBuffering, stdout)
+import System.IO (Handle, IOMode(ReadMode), hClose, hFlush, hGetLine, hPutStrLn, stderr, stdin, stdout, withFile)
+import System.IO.Error (tryIOError)
 import System.IO.Temp (createTempDirectory)
-import System.Process (CreateProcess(..), ProcessHandle, StdStream(..), createProcess, proc, terminateProcess, waitForProcess)
+import System.Posix.IO (FdOption(CloseOnExec), dup, fdToHandle, setFdOption, stdInput, stdOutput)
+import System.Posix.Signals (sigKILL, signalProcess)
+import System.Process (CreateProcess(..), ProcessHandle, StdStream(..), createProcess, getPid, proc, waitForProcess)
 import Trace.Hpc.Util (fromHpcPos)
 
 import Test.Mutaskell.AnalysisSummary (MAnalysisSummary)
@@ -44,124 +47,97 @@ import Test.Mutaskell.Interpreter.ReusedSession (SessionPolicy(..), evaluateMuta
 import Test.Mutaskell.TestAdapter (Mutant(..), Summary(..), toRun)
 import Test.Mutaskell.TestAdapter.AssertCheckAdapter (AssertCheckRun(..))
 import Test.Mutaskell.Tix (Span, toSpan)
-import Test.Mutaskell.Utils.Common (hash)
 
--- | One long-lived worker child and its stdin/stdout pipes.
-data WorkerChild = WorkerChild
-  { wcIn   :: Handle
-  , wcOut  :: Handle
-  , wcProc :: ProcessHandle
-  }
+type Child = (Maybe Handle, Maybe Handle, Maybe Handle, ProcessHandle)
 
--- | Spawn a persistent worker child speaking the loop protocol on its
--- stdin/stdout.  The child's stderr is inherited, as with single-shot
--- workers, so diagnostics stay visible.
-spawnWorker :: FilePath -> FilePath -> IO WorkerChild
-spawnWorker exe target = do
-  (mIn, mOut, _, ph) <- createProcess (proc exe [target, "--run-mutant-workload-loop"])
-      { std_in = CreatePipe, std_out = CreatePipe, std_err = Inherit }
-  case (mIn, mOut) of
-    (Just hin, Just hout) -> do
-      hSetBuffering hin LineBuffering
-      hSetBuffering hout LineBuffering
-      return (WorkerChild hin hout ph)
-    _ -> do
-      _ <- try (waitForProcess ph) :: IO (Either SomeException ExitCode)
-      fail "worker: failed to create child pipes"
+spawnWorker :: FilePath -> CreateProcess -> IO Child
+spawnWorker dir command = do
+  environ <- getEnvironment
+  createProcess command
+    { env = Just (("TMPDIR", dir) : filter ((/= "TMPDIR") . fst) environ)
+    , close_fds = True }
 
--- | Close a child's stdin (the loop exits on EOF) and reap it.  Best-effort:
--- cleanup must never replace a real result with a cleanup error.
-reapWorker :: WorkerChild -> IO ()
-reapWorker c = do
-  _ <- try (hClose (wcIn c)) :: IO (Either IOException ())
-  _ <- try (terminateProcess (wcProc c)) :: IO (Either SomeException ())
-  _ <- try (waitForProcess (wcProc c)) :: IO (Either SomeException ExitCode)
-  _ <- try (hClose (wcOut c)) :: IO (Either IOException ())
-  return ()
+-- Tests can catch SIGTERM. Stop the child before flushing or closing its pipes.
+reapWorker :: Child -> IO ()
+reapWorker (hin, hout, _, ph) = uninterruptibleMask_ $ do
+  pid <- getPid ph
+  forM_ pid $ \p -> void (tryIOError (signalProcess sigKILL p))
+  void (waitForProcess ph)
+  forM_ [hin, hout] $ mapM_ (tryIOError . hClose)
 
--- | Read ack lines from a worker until the line for this request,
--- @ok\\t<token>@.  Debug chatter on the child's stdout (e.g. @MuDEBUG@
--- traces, including a stray bare @ok@ from test output) is skipped,
--- never mistaken for this request's ack.
-readAck :: Handle -> String -> IO ()
-readAck hout expected = do
-  line <- hGetLine hout
-  unless (line == expected) (readAck hout expected)
+-- The parent owns only threads. Each thread owns its current child, including
+-- any replacement, until the child has been reaped.
+runThreads :: Int -> IO () -> IO ()
+runThreads 0 _ = pure ()
+runThreads n work = bracket start stop $ \(_, done) -> do
+  runThreads (n - 1) work
+  readMVar done >>= either throwIO pure
+  where
+    start = do
+      done <- newEmptyMVar
+      tid <- forkIOWithUnmask $ \unmask -> do
+        outcome <- try (unmask work) :: IO (Either SomeException ())
+        putMVar done outcome
+      pure (tid, done)
+    stop (tid, done) = uninterruptibleMask_ $ killThread tid >> void (readMVar done)
 
--- | Run mutant evaluation using a pool of N persistent worker subprocesses.
--- Each child receives, per mutant, a
--- @workloadPath\\tresultPath\\ttoken@ line on its stdin (tab-separated, so
--- paths containing spaces survive), evaluates the transported 'Workload'
--- (the parent's already-selected mutant plus the effective settings),
--- writes its 'MutantSummary' to the result file and acks @ok\\ttoken@ on
--- stdout.  No candidate generation happens in a
--- child.  hint is not thread-safe; process-level isolation provides safety,
--- and the pool amortises process boot across mutants.  A child that dies or
--- closes its pipe degrades that mutant to the usual @worker:@ 'MSumError'
--- classification and is replaced lazily by the next acquire.  The parent
--- never evaluates mutants itself, so it never loads hint.
+-- | Evaluate the selected mutants in a bounded pool of interpreter processes.
 runWithWorkers :: Int -> WorkloadBase -> [Mutant] -> (MutantSummary -> IO ()) -> IO (MAnalysisSummary, [MutantSummary])
 runWithWorkers numWorkers wbase mutants callback = do
   exe    <- getExecutablePath
+  runWithWorkerExecutable exe numWorkers wbase mutants callback
+
+-- | Run the pool with an explicit path to the worker binary.
+runWithWorkerExecutable :: FilePath -> Int -> WorkloadBase -> [Mutant] -> (MutantSummary -> IO ()) -> IO (MAnalysisSummary, [MutantSummary])
+runWithWorkerExecutable exe numWorkers wbase mutants callback = do
   tmpDir <- getTemporaryDirectory
-  -- Per-run IPC directory: concurrent runs never share workload/result
-  -- paths, so one run cannot read, overwrite or delete another's files.
-  runDir <- createTempDirectory tmpDir "mucheck-pool-XXXXXX"
-  let n = max 1 numWorkers
-  registry <- newIORef []
-  pool <- newMVar []
-  stopping <- newIORef False
-  threadDones <- newIORef []
-  ackCounter <- newIORef (0 :: Int)
-  let spawn = do
-        child <- spawnWorker exe (wbTarget wbase)
-        atomicModifyIORef' registry (\cs -> (child:cs, ()))
-        return child
-      acquire = do
-        mChild <- modifyMVar pool $ \case
-          (c:rest) -> return (rest, Just c)
-          []       -> return ([], Nothing)
-        maybe spawn return mChild
-      release c = modifyMVar_ pool (\idle -> return (c:idle))
-      shutdown = do
-        writeIORef stopping True
-        children <- readIORef registry
-        forM_ children reapWorker
-        -- Pool threads are not the main thread, so an interrupt does not stop
-        -- them. Wait for them to finish before the sweep. A thread that
-        -- passed the stopping check just before this point may still spawn a
-        -- child, so reap the registry again after the join.
-        dones <- readIORef threadDones
-        mapM_ takeMVar dones
-        lateChildren <- readIORef registry
-        forM_ lateChildren reapWorker
-        -- A child stopped by shutdown may never run its own cleanup for the
-        -- mutant it held. Remove this run's IPC files after the children are
-        -- reaped so no writer can recreate them, then the per-run directory
-        -- itself. Removal is best-effort.
-        forM_ mutants $ \mutant -> do
-          let mid = hash (_mutant mutant)
-          removeQuiet (runDir </> ("mucheck-workload-" ++ mid ++ ".json"))
-          removeQuiet (runDir </> ("mucheck-worker-" ++ mid ++ ".txt"))
-        removeQuietDir runDir
-      evalPooled child mutant = do
-        token <- atomicModifyIORef' ackCounter (\c -> let c' = c + 1 in (c', show c'))
-        let mid        = hash (_mutant mutant)
-            wlFile     = runDir </> ("mucheck-workload-" ++ mid ++ ".json")
-            resultFile = runDir </> ("mucheck-worker-" ++ mid ++ ".txt")
+  jobs <- forM (zip [1 :: Int ..] mutants) $ \(i, m) -> do
+    result <- newEmptyMVar
+    pure (show i, m, result)
+  queue <- newIORef jobs
+  progress <- newMVar ()
+  let next = atomicModifyIORef' queue $ \case
+        [] -> ([], Nothing)
+        j:js -> (js, Just j)
+      publish (_, _, var) result = do
+        putMVar var result
+        withMVar progress $ \_ -> void $ tryJust synchronous (callback result)
+      synchronous e = case fromException e :: Maybe SomeAsyncException of
+        Just _ -> Nothing
+        Nothing -> Just e
+      command = (proc exe [wbTarget wbase, "--run-mutant-workload-loop"])
+        { std_in = CreatePipe, std_out = CreatePipe }
+      worker root = next >>= \case
+        Nothing -> pure ()
+        Just job -> runChild root job >> worker root
+      runChild root job@(_, m, _) =
+        bracket (createTempDirectory root "child") removeQuietDir $ \dir ->
+          bracket (tryIOError (spawnWorker dir command)) (mapM_ reapWorker) $ \case
+            Left err -> publish job (MSumError m ("worker: " ++ show err) [])
+            Right (Just hin, Just hout, _, _) -> serve dir hin hout job
+            Right _ -> fail "worker: missing child pipes"
+      serve dir hin hout job@(token, m, _) = do
+        (result, healthy) <- evalPooled dir hin hout token m
+        publish job result
+        when healthy $ next >>= mapM_ (serve dir hin hout)
+      evalPooled runDir hin hout token mutant = do
+        let wlFile     = runDir </> ("mucheck-workload-" ++ token ++ ".json")
+            resultFile = runDir </> ("mucheck-worker-" ++ token ++ ".txt")
             runIt = do
               eWrite <- try (BL.writeFile wlFile (encodeWorkload (mutantWorkload wbase mutant)))
                           :: IO (Either IOException ())
               case eWrite of
                 Left ioerr -> return (MSumError mutant ("worker: workload write error: " ++ show ioerr) [], True)
                 Right () -> do
-                  eSend <- try (hPutStrLn (wcIn child) (wlFile ++ "\t" ++ resultFile ++ "\t" ++ token) >> hFlush (wcIn child))
+                  eSend <- try (BL.hPut hin (encode (wlFile, resultFile, token) <> "\n") >> hFlush hin)
                              :: IO (Either IOException ())
                   case eSend of
                     Left ioerr ->
                       return (MSumError mutant ("worker: subprocess pipe closed: " ++ show ioerr) [], False)
                     Right () -> do
-                      eAck <- try (readAck (wcOut child) ("ok\t" ++ token)) :: IO (Either IOException ())
+                      eAck <- tryIOError $ do
+                        ack <- hGetLine hout
+                        unless (ack == "ok\t" ++ token) (fail "invalid worker acknowledgement")
                       case eAck of
                         Left ioerr ->
                           return (MSumError mutant ("worker: subprocess died during evaluation: " ++ show ioerr) [], False)
@@ -173,82 +149,36 @@ runWithWorkers numWorkers wbase mutants callback = do
                             Right content ->
                               return (workerDeserialize mutant (BL.fromStrict content), True)
         runIt `finally` (removeQuiet wlFile >> removeQuiet resultFile)
-      run = do
-        sem <- newQSem n
-        -- Pre-spawn the pool so the first mutants do not serialise on boot.
-        initial <- mapM (const spawn) [1 .. min n (length mutants)]
-        modifyMVar_ pool (\_ -> return initial)
-        resultVars <- forM mutants $ \mutant -> do
-          var <- newEmptyMVar
-          done <- newEmptyMVar
-          atomicModifyIORef' threadDones (\ds -> (done:ds, ()))
-          let body = do
-                -- Any failure before publication (spawn/acquire or
-                -- evaluation) becomes a classified error for this mutant.
-                -- The parent blocks on @var@, so exactly one 'putMVar'
-                -- must happen even when this thread would otherwise die.
-                eOutcome <- try (do
-                  stop <- readIORef stopping
-                  if stop
-                    then return (MSumError mutant "worker: interrupted before evaluation" [], Nothing)
-                    else do
-                      child <- acquire
-                      eResult <- try (evalPooled child mutant) :: IO (Either SomeException (MutantSummary, Bool))
-                      (result, healthy) <- case eResult of
-                        Left ex -> do
-                          reapWorker child
-                          return (MSumError mutant ("worker: evaluation error: " ++ show ex) [], False)
-                        Right r -> return r
-                      return (result, Just (child, healthy)))
-                  :: IO (Either SomeException (MutantSummary, Maybe (WorkerChild, Bool)))
-                (result, mChild) <- case eOutcome of
-                  Left ex -> return (MSumError mutant ("worker: " ++ show ex) [], Nothing)
-                  Right r -> return r
-                _ <- try (case mChild of
-                  Nothing -> return ()
-                  Just (child, healthy) -> if healthy then release child else reapWorker child)
-                  :: IO (Either SomeException ())
-                putMVar var result
-                -- Callback runs after publication: a throwing callback
-                -- cannot strand the parent waiting on this mutant.
-                _ <- try (callback result) :: IO (Either SomeException ())
-                return ()
-          _ <- forkIO $ bracket_ (waitQSem sem) (signalQSem sem) body
-            `finally` putMVar done ()
-          return var
-        summaries <- mapM takeMVar resultVars
-        return (summaryFromMutantSummaries summaries, summaries)
-  run `finally` shutdown
+  bracket (createTempDirectory tmpDir "mucheck-pool-") removeQuietDir $ \root ->
+    runThreads (min (max 1 numWorkers) (length jobs)) (worker root)
+  summaries <- mapM (\(_, _, result) -> readMVar result) jobs
+  pure (summaryFromMutantSummaries summaries, summaries)
 
 -- | Evaluate a single mutant by spawning a fresh mutaskell subprocess with a
 -- workload document for it.
 evalOneWorker :: FilePath -> FilePath -> WorkloadBase -> Mutant -> IO MutantSummary
-evalOneWorker exe tmpDir wbase mutant = do
-  -- Same per-run directory mechanism as the pool, scoped to this call.
-  runDir <- createTempDirectory tmpDir "mucheck-single-XXXXXX"
-  let mid        = hash (_mutant mutant)
-      wlFile     = runDir </> ("mucheck-workload-" ++ mid ++ ".json")
-      resultFile = runDir </> ("mucheck-worker-" ++ mid ++ ".txt")
-      childArgs  = [ wbTarget wbase, "--run-mutant-workload", wlFile
-                   , "--worker-output", resultFile ]
-      runWorker = do
-        eWrite <- try (BL.writeFile wlFile (encodeWorkload (mutantWorkload wbase mutant)))
-                    :: IO (Either IOException ())
-        case eWrite of
-          Left ioerr -> return $ MSumError mutant ("worker: workload write error: " ++ show ioerr) []
-          Right () -> do
-            (_, _, _, ph) <- createProcess (proc exe childArgs)
-            ec <- waitForProcess ph
-            case ec of
-              ExitSuccess -> do
-                eContent <- try (BS.readFile resultFile) :: IO (Either IOException BS.ByteString)
-                case eContent of
-                  Left  ioerr ->
-                    return $ MSumError mutant ("worker: read error: " ++ show (ioerr :: IOException)) []
-                  Right content -> return $ workerDeserialize mutant (BL.fromStrict content)
-              ExitFailure code ->
-                return $ MSumError mutant ("worker: subprocess exited with code " ++ show code) []
-  runWorker `finally` (removeQuiet wlFile >> removeQuiet resultFile >> removeQuietDir runDir)
+evalOneWorker exe tmpDir wbase mutant =
+  bracket (createTempDirectory tmpDir "mucheck-single-") removeQuietDir evalIn
+ where
+  evalIn runDir = do
+    let wlFile = runDir </> "workload.json"
+        resultFile = runDir </> "result.json"
+        childArgs = [ wbTarget wbase, "--run-mutant-workload", wlFile
+                    , "--worker-output", resultFile ]
+    eWrite <- tryIOError (BL.writeFile wlFile (encodeWorkload (mutantWorkload wbase mutant)))
+    case eWrite of
+      Left err -> pure $ MSumError mutant ("worker: workload write error: " ++ show err) []
+      Right () -> do
+        ec <- bracket (spawnWorker runDir (proc exe childArgs)) reapWorker $
+                \(_, _, _, ph) -> waitForProcess ph
+        case ec of
+          ExitSuccess -> do
+            content <- tryIOError (BS.readFile resultFile)
+            pure $ case content of
+              Left err -> MSumError mutant ("worker: read error: " ++ show err) []
+              Right bytes -> workerDeserialize mutant (BL.fromStrict bytes)
+          ExitFailure code ->
+            pure $ MSumError mutant ("worker: subprocess exited with code " ++ show code) []
 
 -- | Remove a file, swallowing IO errors. Cleanup is best-effort: a failed
 -- unlink must not replace the worker's real result with an error.
@@ -261,7 +191,7 @@ removeQuiet p = do
 -- as 'removeQuiet'.
 removeQuietDir :: FilePath -> IO ()
 removeQuietDir p = do
-    _ <- try (removeDirectoryRecursive p) :: IO (Either SomeException ())
+    _ <- tryIOError (removeDirectoryRecursive p)
     return ()
 
 -- | Serialize a 'MutantSummary' to a self-contained JSON object.  A single
@@ -467,37 +397,28 @@ runWorkloadMode workloadPath mOut = do
         Nothing -> return ()
         Just f  -> BL.writeFile f (workerSerialize summary)
 
--- | Persistent worker-child entry point: read
--- @workloadPath\\tresultPath\\ttoken@ lines from stdin until EOF (tab is
--- the only separator, so paths containing spaces survive), evaluate each
--- transported workload exactly as the single-shot mode does, write its
--- result file, and ack with an @ok\\ttoken@ line on stdout (which the
--- parent reads; any other stdout chatter is skipped by the parent).
--- Single-shot 'runWorkloadMode' is unchanged.
+-- | Keep both protocol pipes private, including when tests launch programs.
 runWorkloadLoopMode :: IO ()
-runWorkloadLoopMode = do
-    hSetBuffering stdout LineBuffering
-    loop
+runWorkloadLoopMode =
+  bracket (privatePipe stdInput) hClose $ \requests ->
+  bracket (privatePipe stdOutput) hClose $ \acks -> do
+    withFile "/dev/null" ReadMode (`hDuplicateTo` stdin)
+    hDuplicateTo stderr stdout
+    loop requests acks
   where
-    loop = do
-        eLine <- try getLine :: IO (Either IOException String)
+    privatePipe fd = do
+        copy <- dup fd
+        setFdOption copy CloseOnExec True
+        fdToHandle copy
+    loop :: Handle -> Handle -> IO ()
+    loop requests acks = do
+        eLine <- tryIOError (BS.hGetLine requests)
         case eLine of
             Left _ -> return ()
-            Right line -> case splitTabs line of
-                [workloadPath, resultPath, token] -> do
-                    eWl <- decodeWorkloadFile workloadPath
-                    summary <- case eWl of
-                        Left err -> return $ MSumError workloadErrorMutant err []
-                        Right wl -> evalWorkload wl
-                    BL.writeFile resultPath (workerSerialize summary)
-                    putStrLn ("ok\t" ++ token)
-                    hFlush stdout
-                    loop
-                _ -> return ()
-
--- | Split on tab only. Unlike 'words', spaces inside a field (for example
--- a 'TMPDIR' containing a space) are preserved.
-splitTabs :: String -> [String]
-splitTabs s = case break (== '\t') s of
-    (field, '\t' : rest) -> field : splitTabs rest
-    (field, _)           -> [field]
+            Right line -> case decode (BL.fromStrict line) of
+                Just (workloadPath, resultPath, token) -> do
+                    runWorkloadMode workloadPath (Just resultPath)
+                    hPutStrLn acks ("ok\t" ++ token)
+                    hFlush acks
+                    loop requests acks
+                Nothing -> fail "worker: invalid request"
