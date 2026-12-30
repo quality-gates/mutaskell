@@ -19,15 +19,6 @@
 -- difference is asserted explicitly; those differences are the compatibility
 -- evidence reported on issue #36.
 --
--- Known reuse divergence this suite cannot pin: with an exception-catching
--- adapter like AssertCheck, production delivers the timeout inside the
--- interpreted action, so the runner records a plain failure (@killed@),
--- while the reused policy applies the timeout in the driving thread and
--- records an @error@ — and its teardown 'killThread' would be swallowed by
--- the same handler, hanging the session.  A case for it would therefore
--- deadlock the suite; the divergence is recorded in the prototype's module
--- header and on the issue instead.
---
 -- Three fixtures cannot run through the production evaluator here: the
 -- fixture-with-imported-module case needs a helper module on the interpreter
 -- search path (which requires a working directory without the package
@@ -46,11 +37,12 @@ import Control.Exception (SomeException, evaluate, try)
 import Data.Typeable (Typeable)
 import Data.List (isPrefixOf)
 import qualified Language.Haskell.Interpreter as I
-import GHC.IO.Handle (hDuplicate, hDuplicateTo)
 import System.Directory (withCurrentDirectory, getCurrentDirectory, listDirectory)
 import System.Environment (withArgs)
-import System.IO (hClose, stderr, stdout)
+import System.IO (hPutStrLn, stderr)
 import System.IO.Temp (withSystemTempDirectory)
+import System.Timeout (timeout)
+import Test.Mutaskell.Utils.Print (catchOutputStr)
 import Test.Hspec
 
 import Test.Mutaskell.Interpreter (MutantSummary (..), evalMutant, mutantPaths, summarizeResults)
@@ -222,7 +214,7 @@ boomSrc = unlines
 -- by a per-test timeout.  It returns @IO Bool@ so no adapter-side handler can
 -- catch the timeout's asynchronous exception (the AssertCheck adapter's
 -- @withCheck@ catches @SomeException@ and would swallow it into a plain test
--- failure; that behaviour is noted on issue #36 instead of tested here).
+-- failure).
 boolSpinSrc :: String
 boolSpinSrc = unlines
     [ "module MutBoolSpin where"
@@ -552,7 +544,56 @@ spec = describe "ReusedSession" $ do
                 (_, firstReused) <- runWith LoadOncePerMutant
                 outcomes firstReused `shouldBe` ["fail"]
 
+    describe "temporary mutant directories" $ do
+        it "leaves a retained copy of the same mutant untouched in both evaluators" $ do
+            pkgEnv <- detectPkgEnv
+            withSystemTempDirectory "mutcheck-private" $ \dir -> do
+                let mutant = mkMutant survivorSrc
+                    (_, file, _) = mutantPaths dir mutant
+                _ <- evalMutant Nothing False dir [] [] mutant :: IO [InterpreterOutput Bool]
+                writeFile file "retained"
+                before <- listDirectory dir
+                _ <- evalMutant Nothing True dir [] [] mutant :: IO [InterpreterOutput Bool]
+                readFile file `shouldReturn` "retained"
+                _ <- evalMutantWithPolicy Nothing True dir pkgEnv [] LoadOncePerMutant [] mutant
+                    :: IO (ReusedStats, [InterpreterOutput Bool])
+                readFile file `shouldReturn` "retained"
+                listDirectory dir `shouldReturn` before
+
     describe "timeout" $ do
+        it "stops even if a test catches cancellation and returns success" $ do
+            let src = unlines
+                    [ "module Catches where"
+                    , "import Control.Concurrent (threadDelay)"
+                    , "import Control.Exception (catch, SomeException)"
+                    , "slow = catch (threadDelay 10000000 >> pure True) recover"
+                    , "recover :: SomeException -> IO Bool"
+                    , "recover _ = pure True"
+                    ]
+            result <- timeout 8000000 $
+                runPolicy LoadOncePerMutant (Just 3000000) [] ["pure True", "slow", "pure True"] src
+                    :: IO (Maybe (ReusedStats, [InterpreterOutput Bool]))
+            fmap (outcomes . snd) result `shouldBe` Just ["pass", "error"]
+
+        it "restores both streams when the caller interrupts an AssertCheck run" $ do
+            let src = unlines
+                    [ "module SlowCheck where"
+                    , "import Test.Mutaskell.TestAdapter.AssertCheck"
+                    , "import System.IO.Unsafe (unsafePerformIO)"
+                    , "import Control.Concurrent (threadDelay)"
+                    , "slow = unsafePerformIO (threadDelay 10000000 >> pure AssertSuccess)"
+                    ]
+            (result, output) <- catchOutputStr $ do
+                interrupted <- timeout 3000000 $
+                    runPolicy LoadOncePerMutant Nothing [] ["assertCheckResult slow"] src
+                        :: IO (Maybe (ReusedStats, [InterpreterOutput AssertStatus]))
+                putStrLn "stdout restored"
+                hPutStrLn stderr "stderr restored"
+                return interrupted
+            fmap (outcomes . snd) result `shouldBe` Nothing
+            output `shouldContain` "stdout restored"
+            output `shouldContain` "stderr restored"
+
         it "abandons the test and tears the session down under both policies" $ do
             (fstats, fresults) <- runPolicy FreshPerTest (Just 1000000) [] boolSpinTests boolSpinSrc
                 :: IO (ReusedStats, [InterpreterOutput Bool])
@@ -584,19 +625,9 @@ spec = describe "ReusedSession" $ do
 
     describe "uncaught runtime exception (custom adapter)" $ do
         it "propagates out of the production evaluator and the fresh policy" $ do
-            -- The production catchOutput restores the process streams only
-            -- when a run completes; a run aborted by an exception leaks the
-            -- redirection into this test process.  Capture the real streams
-            -- and restore them after the run so later output stays visible.
-            goodOut <- hDuplicate stdout
-            goodErr <- hDuplicate stderr
             prodExc <- withSystemTempDirectory "mutcheck-reused" $ \dir ->
                 try (evalMutant Nothing False dir [] boolTests (mkMutant boomSrc))
                     :: IO (Either SomeException [InterpreterOutput Bool])
-            hDuplicateTo goodOut stdout
-            hDuplicateTo goodErr stderr
-            hClose goodOut
-            hClose goodErr
             isLeft prodExc `shouldBe` True
             pkgEnv <- detectPkgEnv
             freshExc <- withSystemTempDirectory "mutcheck-reused" $ \dir ->

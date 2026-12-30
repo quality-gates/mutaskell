@@ -3,7 +3,7 @@
 -- | Common print utilities
 module Test.Mutaskell.Utils.Print where
 
-import Control.Exception (SomeException, finally, try)
+import Control.Exception (bracket, finally, mask)
 import Data.List (intercalate)
 import Debug.Trace
 
@@ -50,23 +50,18 @@ catchOutput fn f = do
         Just _ -> f
         Nothing -> withFile fn WriteMode (redirectToHandle f)
 
--- | Redirect out and err to handle. The original handles are restored
--- in a 'finally', so an exception (including a timeout abandoned
--- mid-capture) cannot leave this process with stdout/stderr still
--- redirected to the capture file.
+-- | Save both streams before changing either. Restore them even if setup fails.
 redirectToHandle :: IO b -> Handle -> IO b
-redirectToHandle f tmph = do
-    stdout_dup <- hDuplicate stdout
-    stderr_dup <- hDuplicate stderr
-    hDuplicateTo tmph stdout
-    hDuplicateTo tmph stderr
-    hClose tmph
-    f `finally` do
-        _ <- try (hDuplicateTo stdout_dup stdout) :: IO (Either SomeException ())
-        _ <- try (hDuplicateTo stderr_dup stderr) :: IO (Either SomeException ())
-        _ <- try (hClose stdout_dup) :: IO (Either SomeException ())
-        _ <- try (hClose stderr_dup) :: IO (Either SomeException ())
-        return ()
+redirectToHandle f tmph =
+    bracket (hDuplicate stdout) hClose $ \out ->
+    bracket (hDuplicate stderr) hClose $ \err ->
+    mask $ \restore -> do
+        let redirect = do
+                hDuplicateTo tmph stdout
+                hDuplicateTo tmph stderr
+                hClose tmph
+                restore f
+        redirect `finally` (hDuplicateTo err stderr `finally` hDuplicateTo out stdout)
 
 -- | Conditionally print a message if MuDEBUG is set
 say :: String -> IO ()

@@ -15,11 +15,11 @@ module Test.Mutaskell.Interpreter
     , findPkgEnvArgs
     , resolveMutantDir
     , mutantPaths
+    , withMutantDirectory
     , parentDir
     ) where
 
-import Control.Exception (IOException, finally, try)
-import Control.Monad (when)
+import Control.Exception (IOException, try)
 import Control.Monad.Trans (liftIO)
 import Data.Char (isAlphaNum)
 import Data.Either (lefts, partitionEithers, rights)
@@ -28,9 +28,9 @@ import Data.Maybe (isNothing)
 import Data.Typeable
 import qualified Language.Haskell.Interpreter as I
 import qualified Language.Haskell.Interpreter.Unsafe as IU
-import System.Directory (createDirectoryIfMissing, getCurrentDirectory, listDirectory, removeDirectoryRecursive)
+import System.Directory (createDirectoryIfMissing, getCurrentDirectory, listDirectory)
 import System.Environment (withArgs)
-import System.IO.Temp (getCanonicalTemporaryDirectory)
+import System.IO.Temp (getCanonicalTemporaryDirectory, withTempDirectory)
 import System.Timeout (timeout)
 
 import Test.Mutaskell.AnalysisSummary
@@ -116,6 +116,14 @@ evaluateMutants _numWorkers mtimeout keepDir extraArgs mcallback m mutants tests
 resolveMutantDir :: Maybe FilePath -> IO FilePath
 resolveMutantDir (Just dir) = createDirectoryIfMissing True dir >> return dir
 resolveMutantDir Nothing    = getCanonicalTemporaryDirectory
+
+-- | Isolate temporary runs even when workers evaluate identical source.
+-- Retained mutants keep their stable paths under the requested directory.
+withMutantDirectory :: Bool -> FilePath -> (FilePath -> IO a) -> IO a
+withMutantDirectory True root use = do
+    createDirectoryIfMissing True root
+    withTempDirectory root "mutaskell" use
+withMutantDirectory False root use = use root
 
 -- | Extract the module name from the first line of a Haskell source string.
 -- Returns @\"Main\"@ if no @module@ declaration is found.
@@ -218,21 +226,15 @@ evalMutantWithPkgEnv ::
     Mutant ->
     -- | Returns the result of test runs
     IO [InterpreterOutput t]
-evalMutantWithPkgEnv pkgEnvArgs mtimeout doDelete mutantDir extraArgs tests mutant@Mutant{..} = do
-    let (hashDir, mutantFile, logF) = mutantPaths mutantDir mutant
-
-    say mutantFile
-
-    let runMutant = do
-            createDirectoryIfMissing True (parentDir mutantFile)
-            writeResult <- try (writeFile mutantFile _mutant) :: IO (Either IOException ())
-            case writeResult of
-                Left err -> return [Io{_io = Left (I.UnknownError ("write error: " ++ show err)), _ioLog = ""}]
-                Right () -> stopFast (evalTestWithPkgEnv pkgEnvArgs mtimeout extraArgs mutantFile logF) tests
-        cleanupHashDir = when doDelete $ do
-            _ <- try (removeDirectoryRecursive hashDir) :: IO (Either IOException ())
-            return ()
-    runMutant `finally` cleanupHashDir
+evalMutantWithPkgEnv pkgEnvArgs mtimeout doDelete mutantDir extraArgs tests mutant@Mutant{..} =
+    withMutantDirectory doDelete mutantDir $ \dir -> do
+        let (_, mutantFile, logF) = mutantPaths dir mutant
+        say mutantFile
+        createDirectoryIfMissing True (parentDir mutantFile)
+        writeResult <- try (writeFile mutantFile _mutant) :: IO (Either IOException ())
+        case writeResult of
+            Left err -> return [Io{_io = Left (I.UnknownError ("write error: " ++ show err)), _ioLog = ""}]
+            Right () -> stopFast (evalTestWithPkgEnv pkgEnvArgs mtimeout extraArgs mutantFile logF) tests
 
 {- | Stop mutant runs at the first sign of problems (invalid mutants or test
 failure).
