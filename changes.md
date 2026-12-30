@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.9.0]
+  * Added: opt-in `--reuse-session` flag (config key `reuse_session`, default off) loads each mutant module once and runs its ordered tests in one hint session (#149). Tests must be state-independent under reuse, and exception-catching runners such as AssertCheck's `withCheck` change timeout classification (error instead of plain failure) and can swallow session teardown, so they must not be combined with reuse.
+  * Perf: `--workers` now uses a persistent pool of long-lived worker subprocesses instead of spawning a fresh process per mutant; a dead worker degrades that mutant to the usual `worker:` error classification and is replaced (#150). Package-environment discovery (`findPkgEnvArgs`) is computed once per run instead of per test (#145).
+  * Fixed: cleanup is exception-safe — mutant hash directories, worker workload/result IPC files, project shard copies (directory, `.files`, `.result`), and spec temp files are removed in `finally` paths even on failure (#146, #151). `survivors.txt` is truncated at the start of each project run so it describes the latest run only (#147). `scripts/dogfood.sh` removes stale `.mutaskell/dogfood.*` evidence directories from previous runs at startup (#148).
+
 ## [0.8.58]
   * Fixed: `--git-diff-base REF` now stops with exit code 2 and `Error: git diff failed for base ref 'REF'` when `git diff` fails. Before, a missing, mistyped, or unfetched REF made mutaskell mutate every file and line and exit 0 (#130).
 
