@@ -179,6 +179,7 @@ runSerial opts = do
             -- Each file's evaluation restores the original after every mutant and in a
             -- `finally`, so an interrupt cannot leave mutated source behind (AC 6).
             -- Between files no file is in a mutated state, so no extra guard is needed.
+            resetSurvivors
             (completedAll, msum) <- walk opts buildCmd testCmd mtimeout deadline coverage budgetRef pending
 
             putStrLn ""
@@ -436,6 +437,7 @@ runParallel opts = do
             putStrLn $ "  root:  " ++ root
             putStrLn $ "Discovered " ++ show (length diffFiles)
                 ++ " source file(s); sharding across workers.\n"
+            resetSurvivors
             let perJobMax = fmap (\m -> max 1 (m `div` length shards)) (optMaxMutants opts)
             jobs <- forM (zip [1 :: Int ..] shards) $ \(i, shard) -> do
                 let wdir  = tmp </> ("mutaskell-job-" ++ show i)
@@ -911,6 +913,11 @@ recordDone file = appendFile progressFile (file ++ "\n")
 -- | Remove the progress record so subsequent runs evaluate all files.
 clearProgress :: IO ()
 clearProgress = removeIfExists progressFile
+
+-- | The survivor report describes the latest run only, so a run starts by
+-- truncating any report a previous run left behind.
+resetSurvivors :: IO ()
+resetSurvivors = writeFile survivorsFile ""
 
 recordSurvivors :: String -> FilePath -> [(Mutant, Outcome)] -> IO ()
 recordSurvivors origSrc file rs = do

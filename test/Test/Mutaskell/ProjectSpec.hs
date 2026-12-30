@@ -388,6 +388,11 @@ spec = describe "runProject (serial)" $ do
             survivors <- strictRead (root </> stateDir </> "survivors.txt")
             survivors `shouldSatisfy`
                 containsAll ["    - ", "    + "]
+            -- A second identical run rewrites the report instead of appending.
+            ec2 <- try (runProjectRestoring opts)
+            ec2 `shouldBe` Left (ExitFailure 4)
+            survivors2 <- strictRead (root </> stateDir </> "survivors.txt")
+            sort (lines survivors2) `shouldBe` sort (lines survivors)
 
     it "mutates only files under a scope subdirectory while running commands from project root" $
         withSystemTempDirectory "mutaskell-proj" $ \root -> do
