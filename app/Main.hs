@@ -31,7 +31,7 @@ import App.Output
 import App.Worker (runWithWorkers, runWorkloadLoopMode, runWorkloadMode, workerSerialize, WorkloadBase(..))
 
 import Control.Concurrent (forkIO, killThread, myThreadId, threadDelay, throwTo)
-import Control.Exception (Exception(..), IOException, handle, try)
+import Control.Exception (Exception(..), IOException, asyncExceptionFromException, asyncExceptionToException, handle, try)
 import Control.Monad (unless, when)
 import qualified Data.ByteString.Lazy as BL
 import Data.IORef (modifyIORef', newIORef, readIORef)
@@ -76,7 +76,9 @@ findTixFile = do
 -- cleanup paths that guard mutant and worker temporary files.
 newtype Interrupted = Interrupted Int deriving Show
 
-instance Exception Interrupted
+instance Exception Interrupted where
+  toException = asyncExceptionToException
+  fromException = asyncExceptionFromException
 
 -- | Install handlers that throw 'Interrupted' into the main thread. Each
 -- handler acts once. A second signal uses the default action and stops the
