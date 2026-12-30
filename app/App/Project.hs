@@ -71,6 +71,7 @@ import System.Environment (getExecutablePath)
 import System.Exit (ExitCode (..), exitSuccess, exitWith)
 import System.FilePath (makeRelative, takeDirectory, takeExtension, takeFileName, (</>))
 import System.IO (hPutStrLn, readFile', stderr)
+import System.IO.Temp (createTempDirectory)
 import System.Process (ProcessHandle, callProcess, createProcess, proc, terminateProcess, waitForProcess)
 
 import App.Exit (applyExitPolicy)
@@ -438,11 +439,17 @@ runParallel opts = do
             putStrLn $ "Discovered " ++ show (length diffFiles)
                 ++ " source file(s); sharding across workers.\n"
             resetSurvivors
+            -- Shard copies live under a per-invocation directory, so
+            -- concurrent invocations never share (or delete) each other's
+            -- checkouts. The whole directory is removed on every exit path.
+            runDir <- createTempDirectory tmp "mutaskell-jobrun-XXXXXX"
             let perJobMax = fmap (\m -> max 1 (m `div` length shards)) (optMaxMutants opts)
-                shardPaths = [ let d = tmp </> ("mutaskell-job-" ++ show i)
+                shardPaths = [ let d = runDir </> ("job-" ++ show i)
                                in (d, d ++ ".files", d ++ ".result")
                              | i <- [1 :: Int .. length shards] ]
-                cleanupPaths = mapM_ removeIfExists [p | (w, l, r) <- shardPaths, p <- [w, l, r]]
+                cleanupPaths = do
+                    _ <- try (removeIfExists runDir) :: IO (Either SomeException ())
+                    return ()
             spawnedRef <- newIORef []
             let reapSpawned = do
                     phs <- readIORef spawnedRef
@@ -486,6 +493,10 @@ runParallel opts = do
             outcomes <- case eOutcomes of
                 Left ex -> reapSpawned >> cleanupPaths >> throwIO ex
                 Right os -> return os
+            -- Per-shard finally blocks removed the shard contents; remove
+            -- the now-empty run directory here, before any exit-policy or
+            -- failure exit below can bypass cleanup.
+            cleanupPaths
             let failed   = [i | (i, ec, _) <- outcomes, ec /= ExitSuccess]
                 tallies  = [t | (_, _, t) <- outcomes]
                 (k, a, s, tot) = foldr add4 (0, 0, 0, 0) tallies
