@@ -78,6 +78,7 @@ data Opts = Opts
   , optJobs         :: Int
   , optOnlyFiles    :: Maybe FilePath
   , optResultOut    :: Maybe FilePath
+  , optReuseSession :: Bool
   } deriving (Eq, Show)
 
 -- | Default options: no flags set, no file.
@@ -130,6 +131,7 @@ defaultOpts = Opts
   , optJobs         = 1
   , optOnlyFiles    = Nothing
   , optResultOut    = Nothing
+  , optReuseSession = False
   }
 
 -- | Append test arguments after the shell command's option separator.
@@ -149,7 +151,7 @@ knownYamlKeys =
   , "max_mutants", "json_output", "html_output"
   , "disable_mutators", "enable_mutators"
   , "ignore_source_lines", "skip_without_test"
-  , "exclude_dirs", "workers"
+  , "exclude_dirs", "workers", "reuse_session"
   ]
 
 -- | Typed representation of the @.mucheck.yaml@ config file.
@@ -168,6 +170,7 @@ data YamlConfig = YamlConfig
   , ycSkipWithoutTest   :: Maybe Bool
   , ycExcludeDirs       :: Maybe [String]
   , ycWorkers           :: Maybe Int
+  , ycReuseSession      :: Maybe Bool
   }
 
 instance FromJSON YamlConfig where
@@ -191,6 +194,7 @@ instance FromJSON YamlConfig where
                     <*> obj .:? "skip_without_test"
                     <*> obj .:? "exclude_dirs"
                     <*> obj .:? "workers"
+                    <*> obj .:? "reuse_session"
 
 -- | Apply a parsed 'YamlConfig' to an 'Opts' record.
 -- Config values fill in defaults; CLI flags (applied later) override these.
@@ -210,6 +214,7 @@ applyYamlConfigRecord cfg opts = opts
     , optSkipWithoutTest = fromMaybe (optSkipWithoutTest opts) (ycSkipWithoutTest cfg)
     , optExcludeDirs    = optExcludeDirs opts    ++ fromMaybe [] (ycExcludeDirs cfg)
     , optWorkers        = fromMaybe (optWorkers opts) (ycWorkers cfg)
+    , optReuseSession   = fromMaybe (optReuseSession opts) (ycReuseSession cfg)
     }
 
 -- | Load config and return either an error string or an 'Opts' transformer.
@@ -435,6 +440,9 @@ optsParser base = Opts
           ( long "result-out" <> metavar "FILE"
           <> value (optResultOut base)
           <> internal )
+    <*> flag (optReuseSession base) True
+          ( long "reuse-session"
+          <> help "Opt-in: load mutant module once per mutant and run its tests in one hint session (tests must be state-independent; do not combine with exception-catching runners)" )
 
 -- | 'ParserInfo' wrapping 'optsParser'.  Use with 'execParser' in 'Main' or
 -- 'execParserPure' in tests.

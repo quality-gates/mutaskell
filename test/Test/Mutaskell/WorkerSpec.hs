@@ -48,6 +48,7 @@ base = WorkloadBase
     , wbTimeout     = Nothing
     , wbKeepMutants = Nothing
     , wbTestArgs    = []
+    , wbReuseSession = False
     }
 
 -- | Every test in the example module, built the way the parent builds them.

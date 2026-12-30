@@ -33,6 +33,7 @@ import Trace.Hpc.Util (fromHpcPos)
 import Test.Mutaskell.AnalysisSummary (MAnalysisSummary)
 import Test.Mutaskell.Config (MuVar(..), parseMuVar, showMuVar)
 import Test.Mutaskell.Interpreter (MutantSummary(..), evaluateMutants, summaryFromMutantSummaries)
+import Test.Mutaskell.Interpreter.ReusedSession (SessionPolicy(..), evaluateMutantsWithPolicy)
 import Test.Mutaskell.TestAdapter (Mutant(..), Summary(..), toRun)
 import Test.Mutaskell.TestAdapter.AssertCheckAdapter (AssertCheckRun(..))
 import Test.Mutaskell.Tix (Span, toSpan)
@@ -150,6 +151,7 @@ data WorkloadBase = WorkloadBase
   , wbTimeout     :: Maybe Int    -- ^ per-mutant timeout in microseconds
   , wbKeepMutants :: Maybe FilePath -- ^ keep-dir for mutant files (Nothing = temp, deleted)
   , wbTestArgs    :: [String]     -- ^ extra args forwarded to test invocations
+  , wbReuseSession :: Bool        -- ^ opt-in: load mutant once per mutant in the child
   } deriving (Eq, Show)
 
 -- | The complete input for one worker child: the parent's already-selected
@@ -162,6 +164,7 @@ data Workload = Workload
   , wTimeout     :: Maybe Int    -- ^ per-mutant timeout in microseconds
   , wKeepMutants :: Maybe FilePath
   , wTestArgs    :: [String]
+  , wReuseSession :: Bool
   } deriving (Eq, Show)
 
 -- | Build the per-mutant workload a child evaluates from the shared
@@ -174,6 +177,7 @@ mutantWorkload base' m = Workload
   , wTimeout     = wbTimeout base'
   , wKeepMutants = wbKeepMutants base'
   , wTestArgs    = wbTestArgs base'
+  , wReuseSession = wbReuseSession base'
   }
 
 -- | Serialize a 'Workload' to the JSON transport format.  aeson emits UTF-8,
@@ -190,6 +194,7 @@ encodeWorkload w = encode $ object
     , "timeout"    .= wTimeout w
     , "keepMutants".= wKeepMutants w
     , "testArgs"   .= wTestArgs w
+    , "reuseSession" .= wReuseSession w
     ]
   where m = wMutant w
 
@@ -226,6 +231,7 @@ decodeWorkload txt = do
         mtimeout    <- o .:? "timeout"
         mKeepMutants<- o .:? "keepMutants"
         testArgs    <- o .:? "testArgs" .!= []
+        reuseSession <- o .:? "reuseSession" .!= False
         pure $ Workload
             { wTarget      = target
             , wMutant      = Mutant{_mutant = msrc, _mtype = mtype, _mspan = sp}
@@ -233,6 +239,7 @@ decodeWorkload txt = do
             , wTimeout     = mtimeout
             , wKeepMutants = mKeepMutants
             , wTestArgs    = testArgs
+            , wReuseSession = reuseSession
             }
 
 -- | Read and decode a workload file. A missing or unreadable file is a
@@ -263,15 +270,20 @@ workloadErrorMutant = Mutant
 evalWorkload :: Workload -> IO MutantSummary
 evalWorkload wl = do
     let modFile = toRun (wTarget wl) :: AssertCheckRun
-    (_, summaries) <- evaluateMutants
-        1                       -- serial within the child; parallelism is the parent's job
-        (wTimeout wl)
-        (wKeepMutants wl)
-        (wTestArgs wl)
-        Nothing
-        modFile
-        [wMutant wl]
-        (wTests wl)
+    (_, summaries) <-
+        if wReuseSession wl
+            then evaluateMutantsWithPolicy LoadOncePerMutant
+                     1 (wTimeout wl) (wKeepMutants wl) (wTestArgs wl)
+                     Nothing modFile [wMutant wl] (wTests wl)
+            else evaluateMutants
+                     1                       -- serial within the child; parallelism is the parent's job
+                     (wTimeout wl)
+                     (wKeepMutants wl)
+                     (wTestArgs wl)
+                     Nothing
+                     modFile
+                     [wMutant wl]
+                     (wTests wl)
     return $ case summaries of
         (s:_) -> s
         []    -> MSumError (wMutant wl) "worker: evaluation produced no summary" []

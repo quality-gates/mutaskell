@@ -104,6 +104,11 @@ spec = do
             let result = parseOptsFrom defaultOpts ["--workers", "4", "F.hs"]
             fmap optWorkers result `shouldBe` Right 4
 
+        it "--reuse-session sets optReuseSession, default off" $ do
+            fmap optReuseSession (parseOptsFrom defaultOpts ["--reuse-session", "F.hs"]) `shouldBe` Right True
+            optReuseSession defaultOpts `shouldBe` False
+            fmap optReuseSession (parseOptsFrom defaultOpts ["F.hs"]) `shouldBe` Right False
+
         it "--min-msi sets optMinMsi" $ do
             let result = parseOptsFrom defaultOpts ["--min-msi", "80", "F.hs"]
             fmap optMinMsi result `shouldBe` Right (Just 80)
@@ -212,6 +217,11 @@ spec = do
             case parseYamlConfigStr "workers: 3" of
                 Left err -> expectationFailure $ "Parse error: " ++ err
                 Right fn -> optWorkers (fn defaultOpts) `shouldBe` 3
+
+        it "config file reuse_session is applied" $ do
+            case parseYamlConfigStr "reuse_session: true" of
+                Left err -> expectationFailure $ "Parse error: " ++ err
+                Right fn -> optReuseSession (fn defaultOpts) `shouldBe` True
 
         it "config YAML inline list for disable_mutators is parsed" $ do
             case parseYamlConfigStr "disable_mutators: [functions, literal-values]" of

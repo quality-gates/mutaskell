@@ -1,7 +1,6 @@
 {-# LANGUAGE ScopedTypeVariables #-}
 
-{- | Prototype for issue #36: reusing one hint session per mutant across its
-ordered tests.
+{- | Reusing one hint session per mutant across its ordered tests.
 
 The production evaluator ('Test.Mutaskell.evalMutant') starts a fresh hint
 session and loads the mutant module once @per test expression@.  This module
@@ -29,11 +28,13 @@ ordered tests inside one session:
   the ordered run, while production and 'FreshPerTest' propagate it out of
   the evaluation.
 
-This is an investigation artifact, not production behaviour: neither
-'Test.Mutaskell.mucheck' nor the CLI select a policy, and the default
-evaluator is unchanged.  Concurrent mutants still require separate processes
-(hint is not thread-safe, and hint permits only one session per process at a
-time).
+Production use is opt-in only.  The CLI flag @--reuse-session@ (or the
+@reuse_session@ config key) selects 'LoadOncePerMutant' through
+'evaluateMutantsWithPolicy' below.  The default stays fresh per test.
+Tests must be state-independent under reuse.  A test runner that catches
+exceptions must not be combined with reuse.  See the divergences above.
+Concurrent mutants still require separate processes.  Hint is not
+thread-safe.  Hint permits only one session per process at a time.
 -}
 module Test.Mutaskell.Interpreter.ReusedSession
     ( -- * Session policies
@@ -47,6 +48,7 @@ module Test.Mutaskell.Interpreter.ReusedSession
       -- * Evaluation entry points
     , evalOrderedTests
     , evalMutantWithPolicy
+    , evaluateMutantsWithPolicy
     ) where
 
 import Control.Concurrent (forkIO, killThread)
@@ -55,6 +57,7 @@ import Control.Exception (IOException, SomeException (..), bracket, finally, mas
 import Control.Monad (when)
 import Control.Monad.Trans (liftIO)
 import Data.IORef
+import Data.Maybe (isNothing)
 import Data.Typeable (Typeable)
 import GHC.Clock (getMonotonicTimeNSec)
 import qualified Language.Haskell.Interpreter as I
@@ -65,7 +68,16 @@ import GHC.IO.Handle (hDuplicate, hDuplicateTo)
 import System.IO (IOMode (WriteMode), hClose, stderr, stdout, withFile)
 import System.Timeout (timeout)
 
-import Test.Mutaskell.Interpreter (findPkgEnvArgs, mutantPaths, parentDir)
+import Test.Mutaskell.AnalysisSummary (MAnalysisSummary)
+import Test.Mutaskell.Interpreter
+    ( MutantSummary (..)
+    , findPkgEnvArgs
+    , mutantPaths
+    , parentDir
+    , resolveMutantDir
+    , summarizeResults
+    , summaryFromMutantSummaries
+    )
 import Test.Mutaskell.TestAdapter
 import Test.Mutaskell.Utils.Print (say)
 
@@ -427,3 +439,43 @@ evalMutantWithPolicy mtimeout doDelete mutantDir pkgEnv extraArgs policy tests m
             _ <- try (removeDirectoryRecursive hashDir) :: IO (Either IOException ())
             return ()
     runMutant `finally` cleanupHashDir
+
+-- | 'Test.Mutaskell.Interpreter.evaluateMutants' under an explicit
+-- 'SessionPolicy'.  Production callers pass 'LoadOncePerMutant' only when
+-- the user opted in with @--reuse-session@; the default evaluator stays
+-- fresh per test.  The package environment is detected once for the run.
+evaluateMutantsWithPolicy ::
+    (Show b, Typeable b, Summarizable b, TRun a b) =>
+    -- | Session policy for every mutant
+    SessionPolicy ->
+    -- | Number of parallel worker processes (serial in-process; ignored)
+    Int ->
+    -- | Optional per-test timeout in microseconds
+    Maybe Int ->
+    -- | Optional directory to keep mutant files in
+    Maybe FilePath ->
+    -- | Extra arguments forwarded to every test invocation via @withArgs@
+    [String] ->
+    -- | Optional per-mutant callback invoked after each mutant is evaluated
+    Maybe (MutantSummary -> IO ()) ->
+    -- | The module to be evaluated
+    a ->
+    -- | The mutants to be evaluated
+    [Mutant] ->
+    -- | The tests to be used for analysis
+    [TestStr] ->
+    -- | Returns a tuple of full run summary and individual mutant summary
+    IO (MAnalysisSummary, [MutantSummary])
+evaluateMutantsWithPolicy policy _numWorkers mtimeout keepDir extraArgs mcallback m mutants tests = do
+    mutantDir <- resolveMutantDir keepDir
+    pkgEnv <- detectPkgEnv
+    let doDelete = isNothing keepDir
+        evalOne mutant = do
+            (_stats, result) <- evalMutantWithPolicy mtimeout doDelete mutantDir pkgEnv extraArgs policy tests mutant
+            let summary = summarizeResults m tests (mutant, result)
+            case mcallback of
+                Nothing -> return ()
+                Just cb -> cb summary
+            return summary
+    summaries <- mapM evalOne mutants
+    return (summaryFromMutantSummaries summaries, summaries)

@@ -51,6 +51,7 @@ import Test.Mutaskell (sampler)
 import Test.Mutaskell.AnalysisSummary (MAnalysisSummary(..))
 import Test.Mutaskell.Config (Config(..), defaultConfig, showMuVar)
 import Test.Mutaskell.Interpreter (MutantSummary(..), evalTest, evaluateMutants)
+import Test.Mutaskell.Interpreter.ReusedSession (SessionPolicy(..), evaluateMutantsWithPolicy)
 import Test.Mutaskell.Mutation
     ( genMutants, genMutantsFromAST, genSampledMutants, getASTFromFile
     , getASTFromStr, getAllTests )
@@ -227,9 +228,12 @@ runOptsFile opts
                     , wbTimeout     = timeoutUs
                     , wbKeepMutants = optKeepMutants opts
                     , wbTestArgs    = optTestArgs opts
+                    , wbReuseSession = optReuseSession opts
                     }
               runWithWorkers (optWorkers opts) wbase finalMutants progressCallback
-            else evaluateMutants 1 timeoutUs (optKeepMutants opts) (optTestArgs opts) mcallback modFile finalMutants (tests testNames)
+            else if optReuseSession opts
+              then evaluateMutantsWithPolicy LoadOncePerMutant 1 timeoutUs (optKeepMutants opts) (optTestArgs opts) mcallback modFile finalMutants (tests testNames)
+              else evaluateMutants 1 timeoutUs (optKeepMutants opts) (optTestArgs opts) mcallback modFile finalMutants (tests testNames)
         case mtid of
           Nothing  -> return ()
           Just tid -> do
