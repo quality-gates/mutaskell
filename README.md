@@ -77,7 +77,11 @@ suppression; names may end in `*` for a prefix match, so `other:*` matches all
 Run `bash scripts/dogfood.sh` to mutation-test the production Haskell in `src/`
 and `app/` against the real Cabal test suite. The script works in a private
 copy and writes build logs, mutation results, and completion evidence beneath
-`.mutaskell/`. This is a manual audit; automated PR dogfooding is planned as a
+`.mutaskell/`. Save the evidence with your review before starting another
+audit. The next run removes the previous report marked `.managed`. Only one
+audit can run per checkout. If a hard kill leaves `.mutaskell/.dogfood-lock`,
+check that no audit is running before removing the empty lock directory.
+This is a manual audit; automated PR dogfooding is planned as a
 diff-aware workflow. See
 [Coding standards](CODING_STANDARDS.md#production-mutation-gate) for the required
 score, metric choice, and rules for accepting a run.
