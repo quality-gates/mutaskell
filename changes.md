@@ -1,7 +1,7 @@
 # Changelog
 
 ## [0.9.0]
-  * Added: opt-in `--reuse-session` flag (config key `reuse_session`, default off) loads each mutant module once and runs its ordered tests in one hint session (#149). Tests must be state-independent under reuse, and exception-catching runners such as AssertCheck's `withCheck` change timeout classification (error instead of plain failure) and can swallow session teardown, so they must not be combined with reuse.
+  * Added: `--reuse-session` (config key `reuse_session`, default off) loads each mutant once for independent tests (#149). AssertCheck can report a timeout as an interpreter error instead of a test failure.
   * Perf: `--workers` now uses a persistent pool of long-lived worker subprocesses instead of spawning a fresh process per mutant; a dead worker degrades that mutant to the usual `worker:` error classification and is replaced (#150). Package-environment discovery (`findPkgEnvArgs`) is computed once per run instead of per test (#145).
   * Fixed: handle SIGINT and SIGTERM during cleanup of mutant files, worker files and project copies (#146, #151). A hard kill can still leave files behind.
   * Changed: project and `--exec` runs clear the previous survivor report (#147). Save dogfood evidence before the next audit replaces the managed report (#148).

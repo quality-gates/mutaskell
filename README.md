@@ -673,7 +673,7 @@ mutaskell supports several CLI flags for configuring mutation runs and output:
 *   `--no-diffs`: Suppress the per-mutant unified diff output.
 *   `--output-statuses CHARS`: Filter terminal output to specific result types (`k`, `a`, `e`, `s`).
 *   `--workers N`: With N greater than one, reuse N subprocesses to evaluate mutants concurrently. Each process runs its own hint interpreter. The default is serial evaluation.
-*   `--reuse-session`: Opt-in only (default off; config key `reuse_session: true`): load each mutant module once and run its ordered tests in one hint session instead of a fresh session per test. Tests must be state-independent under reuse — state in imported modules persists across tests in the same session. Do not combine with an exception-catching runner such as AssertCheck's `withCheck`: under reuse a timeout is recorded as an interpreter error rather than a plain test failure, and the catching handler can swallow session teardown.
+*   `--reuse-session` (config: `reuse_session: true`, default off): Load each mutant once and run its tests in order in one hint session. Use this only when tests are independent: imported modules can retain state between tests. With AssertCheck's `withCheck`, a timeout can count as an interpreter error instead of a test failure. Keep the default fresh session per test if you rely on that distinction.
 *   `--timeout N`: Kill mutant evaluation after N seconds.
 *   `--timeout-coefficient N`: Set per-mutant timeout to N × measured baseline test-suite runtime.
 *   `--logger-github FILE`: Write GitHub Actions `::warning` annotations for escaped mutants to FILE.
