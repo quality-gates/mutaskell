@@ -170,8 +170,12 @@ runWithWorkers numWorkers wbase mutants callback = do
           done <- newEmptyMVar
           atomicModifyIORef' threadDones (\ds -> (done:ds, ()))
           let body = do
-                stop <- readIORef stopping
-                (result, mChild) <-
+                -- Any failure before publication (spawn/acquire or
+                -- evaluation) becomes a classified error for this mutant.
+                -- The parent blocks on @var@, so exactly one 'putMVar'
+                -- must happen even when this thread would otherwise die.
+                eOutcome <- try (do
+                  stop <- readIORef stopping
                   if stop
                     then return (MSumError mutant "worker: interrupted before evaluation" [], Nothing)
                     else do
@@ -182,12 +186,20 @@ runWithWorkers numWorkers wbase mutants callback = do
                           reapWorker child
                           return (MSumError mutant ("worker: evaluation error: " ++ show ex) [], False)
                         Right r -> return r
-                      return (result, Just (child, healthy))
-                case mChild of
+                      return (result, Just (child, healthy)))
+                  :: IO (Either SomeException (MutantSummary, Maybe (WorkerChild, Bool)))
+                (result, mChild) <- case eOutcome of
+                  Left ex -> return (MSumError mutant ("worker: " ++ show ex) [], Nothing)
+                  Right r -> return r
+                _ <- try (case mChild of
                   Nothing -> return ()
-                  Just (child, healthy) -> if healthy then release child else reapWorker child
-                callback result
+                  Just (child, healthy) -> if healthy then release child else reapWorker child)
+                  :: IO (Either SomeException ())
                 putMVar var result
+                -- Callback runs after publication: a throwing callback
+                -- cannot strand the parent waiting on this mutant.
+                _ <- try (callback result) :: IO (Either SomeException ())
+                return ()
           _ <- forkIO $ bracket_ (waitQSem sem) (signalQSem sem) body
             `finally` putMVar done ()
           return var
