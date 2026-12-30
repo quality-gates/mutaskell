@@ -1,4 +1,3 @@
-{-# LANGUAGE ScopedTypeVariables #-}
 
 {- | Project mode: run mutation testing over a whole repository the way
 Infection (PHP) or a folder-level Go tool does — point it at a directory, and it
@@ -44,8 +43,10 @@ module App.Project
     , firstDiff
     ) where
 
-import Control.Exception (SomeException, evaluate, finally, throwIO, try)
-import Control.Monad (filterM, foldM, forM, forM_, unless, when)
+import Control.Exception
+    ( SomeAsyncException, SomeException, bracketOnError, evaluate, finally
+    , fromException, mask_, tryJust )
+import Control.Monad (filterM, foldM, forM, unless, when)
 import Data.Char (toLower)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import qualified Data.IntMap.Strict as IntMap
@@ -61,7 +62,6 @@ import System.Directory
     , doesDirectoryExist
     , doesFileExist
     , getCurrentDirectory
-    , getTemporaryDirectory
     , listDirectory
     , removeDirectoryRecursive
     , removeFile
@@ -71,8 +71,9 @@ import System.Environment (getExecutablePath)
 import System.Exit (ExitCode (..), exitSuccess, exitWith)
 import System.FilePath (makeRelative, takeDirectory, takeExtension, takeFileName, (</>))
 import System.IO (hPutStrLn, readFile', stderr)
-import System.IO.Temp (createTempDirectory)
-import System.Process (ProcessHandle, callProcess, createProcess, proc, terminateProcess, waitForProcess)
+import System.IO.Error (tryIOError)
+import System.IO.Temp (withSystemTempDirectory)
+import System.Process (callProcess, createProcess, create_group, proc, terminateProcess, waitForProcess)
 
 import App.Exit (applyExitPolicy)
 import App.Filter (checkGitDiff, prepareOperatorFilter)
@@ -232,6 +233,11 @@ shouldStop deadline budgetRef = do
             Nothing -> return False
             Just dl -> (>= dl) <$> getCurrentTime
 
+tryFile :: IO a -> IO (Either SomeException a)
+tryFile = tryJust $ \ex -> case fromException ex :: Maybe SomeAsyncException of
+    Just _ -> Nothing
+    Nothing -> Just ex
+
 -- | Process one source file: parse, generate (bounded), sample, evaluate.
 -- Returns the file's strict summary; any failure is logged and the file
 -- skipped, so the run survives bad files (AC 4).  The full per-mutant results
@@ -241,10 +247,10 @@ processFile
     :: Opts -> String -> String -> Maybe Int -> Maybe UTCTime
     -> CoverageSnapshot -> IORef Int -> FilePath -> IO MAnalysisSummary
 processFile opts buildCmd testCmd mtimeout deadline coverage budgetRef file = do
-    e <- try (processFile' opts buildCmd testCmd mtimeout deadline coverage budgetRef file)
+    e <- tryFile (processFile' opts buildCmd testCmd mtimeout deadline coverage budgetRef file)
     case e of
         Right fsum -> return fsum
-        Left (ex :: SomeException) -> do
+        Left ex -> do
             hPutStrLn stderr $ "SKIP " ++ file ++ ": " ++ show ex
             recordDone file
             return mempty
@@ -315,7 +321,7 @@ runProjectDryRun opts = do
 
 countFile :: Opts -> CoverageSnapshot -> Int -> FilePath -> IO Int
 countFile opts coverage acc file = do
-    e <- try (dryCount opts coverage file) :: IO (Either SomeException (Maybe Int))
+    e <- tryFile (dryCount opts coverage file)
     case e of
         Left ex -> do
             hPutStrLn stderr $ "SKIP " ++ file ++ ": " ++ firstLine (show ex)
@@ -433,70 +439,44 @@ runParallel opts = do
             maybe (return ()) (`writeFile` "0 0 0 0") (optResultOut opts)
         else do
             self <- getExecutablePath
-            tmp  <- getTemporaryDirectory
             putStrLn $ "Project mode (parallel: " ++ show (length shards)
                 ++ " job(s)) on " ++ scope
             putStrLn $ "  root:  " ++ root
             putStrLn $ "Discovered " ++ show (length diffFiles)
                 ++ " source file(s); sharding across workers.\n"
-            -- Shard copies live under a per-invocation directory, so
-            -- concurrent invocations never share (or delete) each other's
-            -- checkouts. The whole directory is removed on every exit path.
-            runDir <- createTempDirectory tmp "mutaskell-jobrun-XXXXXX"
             let perJobMax = fmap (\m -> max 1 (m `div` length shards)) (optMaxMutants opts)
-                shardPaths = [ let d = runDir </> ("job-" ++ show i)
-                               in (d, d ++ ".files", d ++ ".result")
-                             | i <- [1 :: Int .. length shards] ]
-                cleanupPaths = do
-                    _ <- try (removeIfExists runDir) :: IO (Either SomeException ())
-                    return ()
-            spawnedRef <- newIORef []
-            let reapSpawned = do
-                    phs <- readIORef spawnedRef
-                    forM_ phs $ \ph -> do
-                        _ <- try (terminateProcess ph) :: IO (Either SomeException ())
-                        _ <- try (waitForProcess ph) :: IO (Either SomeException ExitCode)
-                        return ()
-            eJobs <- try (forM (zip shardPaths shards) $ \((wdir, listF, resF), shard) -> do
-                removeIfExists wdir
-                -- Exclude build state and, crucially, .ghc.environment.* /
-                -- cabal.project.local: those bake in absolute paths to the
-                -- ORIGINAL repo's dist-newstyle and would misdirect the worker's
-                -- toolchain (and any hint-based tests) to the wrong build.
-                -- (.git, dist-newstyle and .mutaskell are already excluded above.)
-                callProcess "rsync"
-                    [ "-a", "--delete"
-                    , "--exclude", ".git", "--exclude", "dist-newstyle"
-                    , "--exclude", ".mutaskell", "--exclude", ".ghc.environment.*"
-                    , "--exclude", "cabal.project.local"
-                    , root ++ "/", wdir ++ "/" ]
-                writeFile listF (unlines shard)
-                let args = [ wdir, "--jobs", "1", "--only-files", listF
-                           , "--result-out", resF ] ++ passThrough opts perJobMax
-                (_, _, _, ph) <- createProcess (proc self args)
-                modifyIORef' spawnedRef (ph :)
-                return (ph, resF, wdir, listF)) :: IO (Either SomeException [(ProcessHandle, FilePath, FilePath, FilePath)])
-            jobs <- case eJobs of
-                -- A spawn failure must not strand earlier shards' copies or workers.
-                Left ex -> reapSpawned >> cleanupPaths >> throwIO ex
-                Right js -> return js
-            eOutcomes <- try (forM (zip [1 :: Int ..] jobs) $ \(i, (ph, resF, wdir, listF)) -> do
-                (ec, t) <- (do
+                reapSpawned ref = do
+                    phs <- readIORef ref
+                    mapM_ (tryIOError . terminateProcess) phs
+                    mapM_ (tryIOError . waitForProcess) phs
+                spawn runDir ref (i, shard) = do
+                    let wdir = runDir </> ("job-" ++ show i)
+                        listF = wdir ++ ".files"
+                        resF = wdir ++ ".result"
+                        args = [wdir, "--jobs", "1", "--only-files", listF,
+                                "--result-out", resF] ++ passThrough opts perJobMax
+                    -- Local Cabal and GHC files contain absolute paths to the original build.
+                    callProcess "rsync"
+                        [ "-a", "--delete"
+                        , "--exclude", ".git", "--exclude", "dist-newstyle"
+                        , "--exclude", ".mutaskell", "--exclude", ".ghc.environment.*"
+                        , "--exclude", "cabal.project.local"
+                        , root ++ "/", wdir ++ "/" ]
+                    writeFile listF (unlines shard)
+                    mask_ $ do
+                        (_, _, _, ph) <- createProcess (proc self args) { create_group = True }
+                        modifyIORef' ref (ph :)
+                        return (i, ph, resF, wdir)
+                collect (i, ph, resF, wdir) = do
                     ec <- waitForProcess ph
                     t  <- readResult resF
                     mergeSurvivors wdir
                     mergeProgress wdir
-                    return (ec, t))
-                    -- Removed even when the worker failed or collection throws.
-                    `finally` mapM_ removeIfExists [wdir, listF, resF]
-                return (i, ec, t)) :: IO (Either SomeException [(Int, ExitCode, (Int, Int, Int, Int))])
-            outcomes <- case eOutcomes of
-                Left ex -> reapSpawned >> cleanupPaths >> throwIO ex
-                Right os -> return os
-            -- Per-shard finally blocks removed the shard contents; remove
-            -- the now-empty run directory here, before any exit-policy or
-            -- failure exit below can bypass cleanup.
-            cleanupPaths
+                    return (i, ec, t)
+            outcomes <- withSystemTempDirectory "mutaskell-jobrun" $ \runDir ->
+                bracketOnError (newIORef []) reapSpawned $ \ref -> do
+                    jobs <- mapM (spawn runDir ref) (zip [1 :: Int ..] shards)
+                    mapM collect jobs
             let failed   = [i | (i, ec, _) <- outcomes, ec /= ExitSuccess]
                 tallies  = [t | (_, _, t) <- outcomes]
                 (k, a, s, tot) = foldr add4 (0, 0, 0, 0) tallies
@@ -518,7 +498,7 @@ runParallel opts = do
                     applyExitPolicy opts msum
                 else do
                     hPutStrLn stderr $ "ERROR: " ++ show (length failed)
-                        ++ " of " ++ show (length jobs)
+                        ++ " of " ++ show (length outcomes)
                         ++ " worker(s) failed (baseline failure or crash); their"
                         ++ " shards were NOT evaluated. Worker numbers: "
                         ++ show failed ++ ". The score above is incomplete."
@@ -563,7 +543,7 @@ passThrough opts mMax = concat
 -- | Read a worker's @killed alive skipped total@ result line.
 readResult :: FilePath -> IO (Int, Int, Int, Int)
 readResult p = do
-    e <- try (readFile' p) :: IO (Either SomeException String)
+    e <- tryIOError (readFile' p)
     -- Parse defensively: a worker killed mid-write leaves a partial line, and a
     -- bare `read` there would throw and take the whole master run down.
     return $ case e of
@@ -574,7 +554,7 @@ readResult p = do
 mergeSurvivors :: FilePath -> IO ()
 mergeSurvivors wdir = do
     let wsv = wdir </> stateDir </> "survivors.txt"
-    e <- try (readFile' wsv) :: IO (Either SomeException String)
+    e <- tryIOError (readFile' wsv)
     case e of
         Right c -> appendFile survivorsFile c
         Left _  -> return ()
@@ -585,7 +565,7 @@ mergeSurvivors wdir = do
 mergeProgress :: FilePath -> IO ()
 mergeProgress wdir = do
     let wp = wdir </> stateDir </> "progress"
-    e <- try (readFile' wp) :: IO (Either SomeException String)
+    e <- tryIOError (readFile' wp)
     case e of
         Right c -> appendFile progressFile c
         Left _  -> return ()
@@ -891,7 +871,7 @@ cabalFilesIn dir = do
 -- fallback in 'discoverSources' covers files not reached by parsing.
 cabalDirsOf :: FilePath -> IO ([FilePath], [FilePath])
 cabalDirsOf cabal = do
-    e <- try (readFile' cabal) :: IO (Either SomeException String)
+    e <- tryIOError (readFile' cabal)
     case e of
         Left _    -> return ([], [])
         Right txt -> return (go True [] [] (lines txt))

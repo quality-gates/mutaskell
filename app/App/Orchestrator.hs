@@ -46,7 +46,7 @@ module App.Orchestrator
     , firstDiff
     ) where
 
-import Control.Exception (SomeException, evaluate, finally, try)
+import Control.Exception (catch, evaluate, finally, mask, onException)
 import Control.Monad (unless, when)
 import Data.List (find)
 import Data.Maybe (fromMaybe)
@@ -54,11 +54,12 @@ import Data.Time.Clock (UTCTime, getCurrentTime)
 import System.Directory (createDirectoryIfMissing)
 import System.Exit (ExitCode (..), exitSuccess, exitWith)
 import System.IO (hPutStrLn, readFile', stderr)
+import System.IO.Error (isDoesNotExistError)
+import System.Posix.Signals (sigKILL, signalProcessGroup)
 import System.Process
     ( createProcess
-    , interruptProcessGroupOf
+    , getPid
     , shell
-    , terminateProcess
     , waitForProcess
     , create_group
     )
@@ -231,23 +232,22 @@ runCmd mt cmd = do
 -- | Run a shell command in its own process group, killing the whole group if it
 -- exceeds the timeout (so cabal/ghc children do not linger).
 runCmdTimeoutAware :: Maybe Int -> String -> IO CmdResult
-runCmdTimeoutAware mt cmd = do
+runCmdTimeoutAware mt cmd = mask $ \unmask -> do
     -- Redirect the command's output to a log file via the shell.  We must not
     -- use CreatePipe here without draining it: cabal/ghc produce enough output
     -- to fill the pipe buffer and deadlock the child.
     let wrapped = "( " ++ cmd ++ " ) > " ++ execLog ++ " 2>&1"
     (_, _, _, ph) <- createProcess (shell wrapped) { create_group = True }
-    case mt of
-        Nothing -> Exited <$> waitForProcess ph
-        Just us -> do
-            m <- timeout us (waitForProcess ph)
-            case m of
-                Just ec -> return (Exited ec)
-                Nothing -> do
-                    _ <- (try (interruptProcessGroupOf ph) :: IO (Either SomeException ()))
-                    terminateProcess ph
-                    _ <- waitForProcess ph
-                    return TimedOut
+    let stop = do
+            pid <- getPid ph
+            let killGroup pg = signalProcessGroup sigKILL pg `catch` \ex ->
+                    unless (isDoesNotExistError ex) (ioError ex)
+            mapM_ killGroup pid `finally` waitForProcess ph
+        wait = timeout (fromMaybe (-1) mt) (waitForProcess ph)
+    result <- unmask wait `onException` stop
+    case result of
+        Just ec -> return (Exited ec)
+        Nothing -> stop >> return TimedOut
 
 -- | Restore the original file contents.
 restore :: FilePath -> String -> IO ()

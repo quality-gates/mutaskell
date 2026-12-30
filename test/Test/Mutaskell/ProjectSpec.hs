@@ -12,21 +12,30 @@
 -- restructured.
 module Test.Mutaskell.ProjectSpec where
 
-import Control.Exception (finally, try)
-import Control.Monad (forM_)
+import Control.Concurrent (threadDelay)
+import Control.Exception (finally, onException, try)
+import Control.Monad (forM_, when)
 import Data.List (isInfixOf, sort, stripPrefix)
 import System.Directory
     ( createDirectoryIfMissing
+    , doesDirectoryExist
     , doesFileExist
     , getCurrentDirectory
     , listDirectory
     , setCurrentDirectory
     , withCurrentDirectory
     )
+import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>), takeDirectory)
+import System.IO (readFile')
+import System.IO.Error (isDoesNotExistError)
 import System.IO.Temp (withSystemTempDirectory)
-import System.Process (callProcess, readProcessWithExitCode)
+import System.Posix.Signals (nullSignal, sigKILL, signalProcess)
+import System.Posix.Types (ProcessID)
+import System.Process (callProcess, env, getProcessExitCode, proc, readProcessWithExitCode,
+                       terminateProcess, withCreateProcess)
+import System.Timeout (timeout)
 import Test.Hspec
 
 import qualified App.Orchestrator as Orchestrator
@@ -205,8 +214,64 @@ readCounts p = do
         [k, a, sk, t] -> (k, a, sk, t)
         _             -> error ("bad result line: " ++ s)
 
+data CancelAt = BaselineBuild | MutantTest | ShardBuild deriving Eq
+
+checkCancellation :: CancelAt -> Expectation
+checkCancellation phase = withSystemTempDirectory "mutaskell-cancel" $ \tmp -> do
+    let root = tmp </> "project"
+        marker = tmp </> "ready"
+        duringTest = phase == MutantTest
+        jobs = if phase == ShardBuild then "2" else "1"
+        block = "sleep 20 & child=$!; echo $$ $child > \"$READY.tmp\"; "
+             ++ "pwd >> \"$READY.tmp\"; mv \"$READY.tmp\" \"$READY\"; wait"
+        testCmd = "if ! cmp -s M1.hs original; then " ++ block ++ "; fi"
+        args = [root, "--workers", "1", "--jobs", jobs, "--timeout", "30",
+                "--time-budget", "1800", "--max-mutants", "1",
+                "--build-cmd", if duringTest then "true" else block,
+                "--test-cmd", if duringTest then testCmd else "true"]
+            ++ if duringTest then ["--only-files", tmp </> "files"] else []
+        await check = do
+            ready <- check
+            if ready then pure () else threadDelay 20000 >> await check
+        gone pid = do
+            result <- try (signalProcess nullSignal pid) :: IO (Either IOError ())
+            pure (either isDoesNotExistError (const False) result)
+        stop pid = do
+            _ <- try (signalProcess sigKILL pid) :: IO (Either IOError ())
+            pure ()
+    createDirectoryIfMissing True root
+    makeProject root 1
+    writeFile (root </> "original") (sampleModule "M1")
+    writeFile (tmp </> "files") "M1.hs\n"
+    environment <- getEnvironment
+    binary <- findMucheckBin
+    case binary of
+        Nothing -> pendingWith "build mutaskell before running CLI tests"
+        Just exe -> withCreateProcess (proc exe args) { env = Just (("READY", marker) : environment) } $
+            \_ _ _ ph -> do
+                timeout 10000000 (await (doesFileExist marker)) `shouldReturn` Just ()
+                [ids, cwd] <- lines <$> readFile' marker
+                let pids = map read (words ids) :: [ProcessID]
+                flip onException (mapM_ stop pids) $ do
+                    terminateProcess ph
+                    timeout 5000000 (await ((/= Nothing) <$> getProcessExitCode ph))
+                        `shouldReturn` Just ()
+                    getProcessExitCode ph `shouldReturn` Just (ExitFailure 143)
+                    timeout 2000000 (mapM_ (await . gone) pids) `shouldReturn` Just ()
+                    readFile' (root </> "M1.hs") `shouldReturn` sampleModule "M1"
+                    doesFileExist (root </> stateDir </> "progress") `shouldReturn` False
+                    when (phase == ShardBuild) $
+                        doesDirectoryExist (takeDirectory cwd) `shouldReturn` False
+
 spec :: Spec
 spec = describe "runProject (serial)" $ do
+    describe "project cancellation" $ do
+        it "stops the baseline build and its descendants on SIGTERM" $
+            checkCancellation BaselineBuild
+        it "restores the mutant and leaves it pending on SIGTERM" $
+            checkCancellation MutantTest
+        it "stops the single active shard and removes its checkout on SIGTERM" $
+            checkCancellation ShardBuild
     it "finds first changed lines and terminates when sources have no line diff" $ do
         let check firstDiff a b expected =
                 firstDiff a b `shouldBe` expected
