@@ -455,12 +455,12 @@ runParallel opts = do
                         resF = wdir ++ ".result"
                         args = [wdir, "--jobs", "1", "--only-files", listF,
                                 "--result-out", resF] ++ passThrough opts perJobMax
-                    -- Local Cabal and GHC files contain absolute paths to the original build.
+                    -- Keep cabal.project.local: it can select flags and dependencies.
                     callProcess "rsync"
                         [ "-a", "--delete"
                         , "--exclude", ".git", "--exclude", "dist-newstyle"
                         , "--exclude", ".mutaskell", "--exclude", ".ghc.environment.*"
-                        , "--exclude", "cabal.project.local"
+                        , "--exclude", ".stack-work", "--exclude", ".mutants"
                         , root ++ "/", wdir ++ "/" ]
                     writeFile listF (unlines shard)
                     mask_ $ do
