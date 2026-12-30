@@ -3,6 +3,7 @@
 -- | Common print utilities
 module Test.Mutaskell.Utils.Print where
 
+import Control.Exception (SomeException, finally, try)
 import Data.List (intercalate)
 import Debug.Trace
 
@@ -49,7 +50,10 @@ catchOutput fn f = do
         Just _ -> f
         Nothing -> withFile fn WriteMode (redirectToHandle f)
 
--- | Redirect out and err to handle
+-- | Redirect out and err to handle. The original handles are restored
+-- in a 'finally', so an exception (including a timeout abandoned
+-- mid-capture) cannot leave this process with stdout/stderr still
+-- redirected to the capture file.
 redirectToHandle :: IO b -> Handle -> IO b
 redirectToHandle f tmph = do
     stdout_dup <- hDuplicate stdout
@@ -57,10 +61,12 @@ redirectToHandle f tmph = do
     hDuplicateTo tmph stdout
     hDuplicateTo tmph stderr
     hClose tmph
-    res <- f
-    hDuplicateTo stdout_dup stdout
-    hDuplicateTo stderr_dup stderr
-    return res
+    f `finally` do
+        _ <- try (hDuplicateTo stdout_dup stdout) :: IO (Either SomeException ())
+        _ <- try (hDuplicateTo stderr_dup stderr) :: IO (Either SomeException ())
+        _ <- try (hClose stdout_dup) :: IO (Either SomeException ())
+        _ <- try (hClose stderr_dup) :: IO (Either SomeException ())
+        return ()
 
 -- | Conditionally print a message if MuDEBUG is set
 say :: String -> IO ()
