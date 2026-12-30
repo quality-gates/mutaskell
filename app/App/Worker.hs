@@ -27,7 +27,7 @@ import Data.Aeson (encode, decode, eitherDecode, object, (.=), withObject, (.:),
 import Data.Aeson.Types (parseEither, parseMaybe, Parser, (.!=))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
-import Data.IORef (atomicModifyIORef', newIORef, readIORef)
+import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
 import System.Directory (getTemporaryDirectory, removeFile)
 import System.Environment (getExecutablePath)
 import System.Exit (ExitCode(..))
@@ -101,6 +101,8 @@ runWithWorkers numWorkers wbase mutants callback = do
   let n = max 1 numWorkers
   registry <- newIORef []
   pool <- newMVar []
+  stopping <- newIORef False
+  threadDones <- newIORef []
   let spawn = do
         child <- spawnWorker exe (wbTarget wbase)
         atomicModifyIORef' registry (\cs -> (child:cs, ()))
@@ -112,8 +114,24 @@ runWithWorkers numWorkers wbase mutants callback = do
         maybe spawn return mChild
       release c = modifyMVar_ pool (\idle -> return (c:idle))
       shutdown = do
+        writeIORef stopping True
         children <- readIORef registry
         forM_ children reapWorker
+        -- Pool threads are not the main thread, so an interrupt does not stop
+        -- them. Wait for them to finish before the sweep. A thread that
+        -- passed the stopping check just before this point may still spawn a
+        -- child, so reap the registry again after the join.
+        dones <- readIORef threadDones
+        mapM_ takeMVar dones
+        lateChildren <- readIORef registry
+        forM_ lateChildren reapWorker
+        -- A child stopped by shutdown may never run its own cleanup for the
+        -- mutant it held. Remove this run's IPC files after the children are
+        -- reaped so no writer can recreate them. Removal is best-effort.
+        forM_ mutants $ \mutant -> do
+          let mid = hash (_mutant mutant)
+          removeQuiet (tmpDir ++ "/mucheck-workload-" ++ mid ++ ".json")
+          removeQuiet (tmpDir ++ "/mucheck-worker-" ++ mid ++ ".txt")
       evalPooled child mutant = do
         let mid        = hash (_mutant mutant)
             wlFile     = tmpDir ++ "/mucheck-workload-" ++ mid ++ ".json"
@@ -149,17 +167,29 @@ runWithWorkers numWorkers wbase mutants callback = do
         modifyMVar_ pool (\_ -> return initial)
         resultVars <- forM mutants $ \mutant -> do
           var <- newEmptyMVar
-          _ <- forkIO $ bracket_ (waitQSem sem) (signalQSem sem) $ do
-            child <- acquire
-            eResult <- try (evalPooled child mutant) :: IO (Either SomeException (MutantSummary, Bool))
-            (result, healthy) <- case eResult of
-              Left ex -> do
-                reapWorker child
-                return (MSumError mutant ("worker: evaluation error: " ++ show ex) [], False)
-              Right r -> return r
-            if healthy then release child else reapWorker child
-            callback result
-            putMVar var result
+          done <- newEmptyMVar
+          atomicModifyIORef' threadDones (\ds -> (done:ds, ()))
+          let body = do
+                stop <- readIORef stopping
+                (result, mChild) <-
+                  if stop
+                    then return (MSumError mutant "worker: interrupted before evaluation" [], Nothing)
+                    else do
+                      child <- acquire
+                      eResult <- try (evalPooled child mutant) :: IO (Either SomeException (MutantSummary, Bool))
+                      (result, healthy) <- case eResult of
+                        Left ex -> do
+                          reapWorker child
+                          return (MSumError mutant ("worker: evaluation error: " ++ show ex) [], False)
+                        Right r -> return r
+                      return (result, Just (child, healthy))
+                case mChild of
+                  Nothing -> return ()
+                  Just (child, healthy) -> if healthy then release child else reapWorker child
+                callback result
+                putMVar var result
+          _ <- forkIO $ bracket_ (waitQSem sem) (signalQSem sem) body
+            `finally` putMVar done ()
           return var
         summaries <- mapM takeMVar resultVars
         return (summaryFromMutantSummaries summaries, summaries)

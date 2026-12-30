@@ -30,8 +30,8 @@ import App.Output
     )
 import App.Worker (runWithWorkers, runWorkloadLoopMode, runWorkloadMode, workerSerialize, WorkloadBase(..))
 
-import Control.Concurrent (forkIO, killThread, threadDelay)
-import Control.Exception (IOException, try)
+import Control.Concurrent (forkIO, killThread, myThreadId, threadDelay, throwTo)
+import Control.Exception (Exception(..), IOException, handle, try)
 import Control.Monad (unless, when)
 import qualified Data.ByteString.Lazy as BL
 import Data.IORef (modifyIORef', newIORef, readIORef)
@@ -46,6 +46,7 @@ import System.Exit (ExitCode(..), exitSuccess, exitWith)
 import System.FilePath ((</>))
 import System.IO (BufferMode (..), hFlush, hPutStr, hPutStrLn, hSetBuffering, stderr, stdout)
 import System.IO.Temp (withSystemTempDirectory)
+import System.Posix.Signals (Handler(..), installHandler, sigINT, sigTERM)
 
 import Test.Mutaskell (sampler)
 import Test.Mutaskell.AnalysisSummary (MAnalysisSummary(..))
@@ -70,8 +71,31 @@ findTixFile = do
       []    -> Nothing
 
 
+-- | Raised in the main thread when SIGINT or SIGTERM arrives. The payload
+-- is the exit code for that signal. Throwing it unwinds the run through the
+-- cleanup paths that guard mutant and worker temporary files.
+newtype Interrupted = Interrupted Int deriving Show
+
+instance Exception Interrupted
+
+-- | Install handlers that throw 'Interrupted' into the main thread. Each
+-- handler acts once. A second signal uses the default action and stops the
+-- process while cleanup from the first signal is still running.
+installInterruptHandlers :: IO ()
+installInterruptHandlers = do
+  mainTid <- myThreadId
+  let interrupt code = CatchOnce (throwTo mainTid (Interrupted code))
+  _ <- installHandler sigINT (interrupt 130) Nothing
+  _ <- installHandler sigTERM (interrupt 143) Nothing
+  return ()
+
 main :: IO ()
 main = do
+  installInterruptHandlers
+  handle (\(Interrupted code) -> exitWith (ExitFailure code)) runMain
+
+runMain :: IO ()
+runMain = do
   hSetBuffering stdout LineBuffering
   args <- getArgs
   let configPath = extractConfigArg args
