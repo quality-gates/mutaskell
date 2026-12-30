@@ -51,7 +51,7 @@ module Test.Mutaskell.Interpreter.ReusedSession
     , evaluateMutantsWithPolicy
     ) where
 
-import Control.Concurrent (forkIO, killThread)
+import Control.Concurrent (forkIOWithUnmask, killThread)
 import Control.Concurrent.MVar
 import Control.Exception (IOException, SomeException (..), bracket, finally, mask, try)
 import Control.Monad (when)
@@ -230,11 +230,16 @@ evalOrderedTests mtimeout extraArgs mutantFile logF pkgEnv policy tests0@(t0:_) 
         -- The session thread is forked inside the first test's timeout so
         -- that boot, module load and the first expression all fall inside the
         -- first test's limit.  The fork and the thread-id registration are
-        -- masked, so a timeout cannot fire between 'forkIO' and the write
-        -- that lets a later teardown find the thread (otherwise the teardown
-        -- would miss it and the session would leak).
+        -- masked in this thread, so a timeout cannot fire between the fork
+        -- and the write that lets a later teardown find the thread
+        -- (otherwise the teardown would miss it and the session would leak).
+        -- The session thread itself runs unmasked ('forkIOWithUnmask'), so
+        -- a teardown 'killThread' is delivered even while it is busy in a
+        -- CPU-bound interpreted test; a thread forked masked would never
+        -- unmask and could not be killed.
         let forkAndSend = mask $ \restore -> do
-                tid <- forkIO (sessionThread r reqMV respMV doneMV)
+                tid <- forkIOWithUnmask $ \unmask ->
+                    unmask (sessionThread r reqMV respMV doneMV)
                 liftIO (writeIORef tidRef (Just tid))
                 liftIO (bumpSessions r)
                 restore (putMVar reqMV (Just t0) >> takeMVar respMV)
