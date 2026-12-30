@@ -672,7 +672,7 @@ mutaskell supports several CLI flags for configuring mutation runs and output:
 *   `--debug`: Print raw interpreter diagnostics and mutant type during a run.
 *   `--no-diffs`: Suppress the per-mutant unified diff output.
 *   `--output-statuses CHARS`: Filter terminal output to specific result types (`k`, `a`, `e`, `s`).
-*   `--workers N`: Evaluate mutants concurrently using N subprocess workers (default: 1). Uses process-level parallelism to keep hint evaluations isolated.
+*   `--workers N`: With N greater than one, reuse N subprocesses to evaluate mutants concurrently. Each process runs its own hint interpreter. The default is serial evaluation.
 *   `--reuse-session`: Opt-in only (default off; config key `reuse_session: true`): load each mutant module once and run its ordered tests in one hint session instead of a fresh session per test. Tests must be state-independent under reuse — state in imported modules persists across tests in the same session. Do not combine with an exception-catching runner such as AssertCheck's `withCheck`: under reuse a timeout is recorded as an interpreter error rather than a plain test failure, and the catching handler can swallow session teardown.
 *   `--timeout N`: Kill mutant evaluation after N seconds.
 *   `--timeout-coefficient N`: Set per-mutant timeout to N × measured baseline test-suite runtime.
@@ -767,8 +767,9 @@ In project mode mutaskell:
     an interrupted run skips finished work on re-run; `.mutaskell/progress` is
     cleared when a run completes all files so the next run starts fresh. Delete
     `.mutaskell/` to force a fully fresh run if an interrupted run should not be
-    resumed; surviving mutants are written to `.mutaskell/survivors.txt` with a
-    before/after line diff;
+    resumed. Each run clears `.mutaskell/survivors.txt` and writes a before/after
+    diff for each survivor it finds. Save the report before resuming if you need
+    the results for files that already finished;
 *   ends with a single **project-level score**.
 
 All run-state (progress, survivor report, build/test log) lives under a single

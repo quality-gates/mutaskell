@@ -34,7 +34,7 @@ import Control.Concurrent (forkIO, killThread, myThreadId, threadDelay, throwTo)
 import Control.Exception (Exception(..), IOException, asyncExceptionFromException, asyncExceptionToException, handle, try)
 import Control.Monad (unless, when)
 import qualified Data.ByteString.Lazy as BL
-import Data.IORef (modifyIORef', newIORef, readIORef)
+import Data.IORef (atomicModifyIORef', newIORef, readIORef)
 import Data.Maybe (fromMaybe, isJust)
 import Data.List (group, isSuffixOf, isPrefixOf, sort, sortBy)
 import Options.Applicative (execParser)
@@ -225,7 +225,8 @@ runOptsFile opts
         timeoutUs <- resolveTimeout opts (optFile opts) modFile testNames
         let total = length finalMutants
         progressRef <- newIORef (0 :: Int, 0 :: Int, 0 :: Int, 0 :: Int)
-        let progressCallback ms = modifyIORef' progressRef $ \(k,a,e,sk) -> case ms of
+        let progressCallback ms = atomicModifyIORef' progressRef $ \counts -> (advance ms counts, ())
+            advance ms (k,a,e,sk) = case ms of
               MSumKilled  _ _   -> (k+1, a,   e,   sk)
               MSumAlive   _ _   -> (k,   a+1, e,   sk)
               MSumError   {}    -> (k,   a,   e+1, sk)
