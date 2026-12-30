@@ -12,49 +12,51 @@ if [[ -n "$scope_file" && "$scope_file" != /* ]]; then
   scope_file="$PWD/$scope_file"
 fi
 mkdir -p "$repo/.mutaskell"
-# One dogfood run at a time: the lock is taken before stale cleanup, so an
-# overlapping run cannot delete this run's (or a live run's) evidence.
 lock_dir="$repo/.mutaskell/.dogfood-lock"
-if ! mkdir "$lock_dir" 2>/dev/null; then
-  echo "Another dogfood run is already in progress (lock: $lock_dir). Refusing to start." >&2
-  exit 1
-fi
 report=
 work=
 cleanup() {
+  local status=$?
+  trap '' INT TERM
+  set +e
   if [[ -n "$report" && -n "$work" && -d "$work/.mutaskell" ]]; then
-    cp -R "$work/.mutaskell" "$report/run-state"
+    cp -R "$work/.mutaskell" "$report/run-state" || status=1
   fi
   if [[ -n "$work" ]]; then
-    rm -rf "$work"
+    rm -rf "$work" || status=1
   fi
+  rmdir "$lock_dir" || status=1
   if [[ -n "$report" ]]; then
     echo "Dogfood evidence: $report"
   fi
-  rm -rf "$lock_dir"
+  exit "$status"
 }
+trap '' INT TERM
+if ! mkdir "$lock_dir" 2>/dev/null; then
+  echo "Cannot acquire dogfood lock: $lock_dir. Check for an active run." >&2
+  exit 1
+fi
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-# Copy the scope manifest before stale cleanup can delete a manifest stored
-# under a previous report directory, and use the copy thereafter. The copy
-# lives in the work dir, which the stale sweep below never touches.
+# The manifest can belong to the previous report. Save it outside the rsync tree.
 if [[ -n "$scope_file" ]]; then
   if [[ ! -f "$scope_file" ]]; then
     echo "Source manifest not found: $scope_file" >&2
     exit 2
   fi
-  work=$(mktemp -d "${TMPDIR:-/tmp}/mutaskell-dogfood.XXXXXX")
-  cp "$scope_file" "$work/scope-manifest.txt"
-  scope_file="$work/scope-manifest.txt"
 fi
-for stale in "$repo"/.mutaskell/dogfood.*; do
-  [[ -e "$stale" ]] || continue
+report=$(mktemp -d "$repo/.mutaskell/dogfood.XXXXXX")
+if [[ -n "$scope_file" ]]; then
+  LC_ALL=C sort -u "$scope_file" > "$report/sources.txt"
+fi
+touch "$report/.managed"
+for stale in "$repo"/.mutaskell/dogfood.??????; do
+  [[ "$stale" != "$report" && ! -L "$stale" && -f "$stale/.managed" ]] || continue
   rm -rf "$stale"
 done
-report=$(mktemp -d "$repo/.mutaskell/dogfood.XXXXXX")
-if [[ -z "$work" ]]; then
-  work=$(mktemp -d "${TMPDIR:-/tmp}/mutaskell-dogfood.XXXXXX")
-fi
+work=$(mktemp -d "${TMPDIR:-/tmp}/mutaskell-dogfood.XXXXXX")
 
 # Each run gets fresh progress and a private source tree.
 rsync -a --exclude='.git' --exclude='dist-newstyle' --exclude='.stack-work' \
@@ -73,13 +75,7 @@ if [[ -n "$diff_base" ]]; then
   diff_args=(--git-diff-base "$diff_base" --git-diff-lines)
 fi
 cd "$work"
-if [[ -n "$scope_file" ]]; then
-  if [[ ! -f "$scope_file" ]]; then
-    echo "Source manifest not found: $scope_file" >&2
-    exit 2
-  fi
-  LC_ALL=C sort -u "$scope_file" > "$report/sources.txt"
-else
+if [[ -z "$scope_file" ]]; then
   find src app -type f \( -name '*.hs' -o -name '*.lhs' \) | LC_ALL=C sort > "$report/sources.txt"
 fi
 if [[ ! -s "$report/sources.txt" ]]; then
