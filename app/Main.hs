@@ -28,7 +28,7 @@ import App.Output
     , writeJsonLogger
     , writeUpdateBaseline
     )
-import App.Worker (runWithWorkers, runWorkloadMode, workerSerialize, WorkloadBase(..))
+import App.Worker (runWithWorkers, runWorkloadLoopMode, runWorkloadMode, workerSerialize, WorkloadBase(..))
 
 import Control.Concurrent (forkIO, killThread, threadDelay)
 import Control.Exception (IOException, try)
@@ -114,6 +114,9 @@ traceGeneration what = do
 
 runOptsFile :: Opts -> IO ()
 runOptsFile opts
+  | optRunMutantWorkloadLoop opts = do
+      runWorkloadLoopMode
+      exitSuccess
   -- Worker child mode: the parent hands us a workload document holding the
   -- mutant it already selected, so we evaluate it directly.  No candidate
   -- generation, test discovery or timeout calibration happens here.

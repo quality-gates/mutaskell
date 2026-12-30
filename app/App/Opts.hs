@@ -79,6 +79,7 @@ data Opts = Opts
   , optOnlyFiles    :: Maybe FilePath
   , optResultOut    :: Maybe FilePath
   , optReuseSession :: Bool
+  , optRunMutantWorkloadLoop :: Bool
   } deriving (Eq, Show)
 
 -- | Default options: no flags set, no file.
@@ -132,6 +133,7 @@ defaultOpts = Opts
   , optOnlyFiles    = Nothing
   , optResultOut    = Nothing
   , optReuseSession = False
+  , optRunMutantWorkloadLoop = False
   }
 
 -- | Append test arguments after the shell command's option separator.
@@ -443,6 +445,10 @@ optsParser base = Opts
     <*> flag (optReuseSession base) True
           ( long "reuse-session"
           <> help "Opt-in: load mutant module once per mutant and run its tests in one hint session (tests must be state-independent; do not combine with exception-catching runners)" )
+    <*> flag (optRunMutantWorkloadLoop base) True
+          ( long "run-mutant-workload-loop"
+          <> help "Persistent worker-child loop: read 'workloadPath resultPath' lines from stdin until EOF"
+          <> internal )
 
 -- | 'ParserInfo' wrapping 'optsParser'.  Use with 'execParser' in 'Main' or
 -- 'execParserPure' in tests.

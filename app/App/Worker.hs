@@ -14,20 +14,24 @@ module App.Worker
   , decodeWorkloadFile
   , evalWorkload
   , runWorkloadMode
+  , runWorkloadLoopMode
   ) where
 
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar)
+import Control.Concurrent.MVar (modifyMVar, modifyMVar_, newMVar)
 import Control.Concurrent.QSem (newQSem, waitQSem, signalQSem)
-import Control.Exception (IOException, finally, try)
-import Control.Monad (forM, when)
+import Control.Exception (IOException, SomeException, bracket_, finally, try)
+import Control.Monad (forM, forM_, unless, when)
 import Data.Aeson (encode, decode, eitherDecode, object, (.=), withObject, (.:), (.:?), Value)
 import Data.Aeson.Types (parseEither, parseMaybe, Parser, (.!=))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
+import Data.IORef (atomicModifyIORef', newIORef, readIORef)
 import System.Directory (getTemporaryDirectory, removeFile)
 import System.Environment (getExecutablePath)
 import System.Exit (ExitCode(..))
-import System.Process (createProcess, proc, waitForProcess)
+import System.IO (BufferMode(..), Handle, hClose, hFlush, hGetLine, hPutStrLn, hSetBuffering, stdin, stdout)
+import System.Process (CreateProcess(..), ProcessHandle, StdStream(..), createProcess, proc, terminateProcess, waitForProcess)
 import Trace.Hpc.Util (fromHpcPos)
 
 import Test.Mutaskell.AnalysisSummary (MAnalysisSummary)
@@ -39,28 +43,128 @@ import Test.Mutaskell.TestAdapter.AssertCheckAdapter (AssertCheckRun(..))
 import Test.Mutaskell.Tix (Span, toSpan)
 import Test.Mutaskell.Utils.Common (hash)
 
--- | Run mutant evaluation using N parallel worker subprocesses.
--- Each worker is a fresh mutaskell process that receives a 'Workload'
--- document — the parent's already-selected mutant plus the effective
--- evaluation settings — evaluates it via @--run-mutant-workload@ and writes
--- its 'MutantSummary' to a temp file.  No candidate generation happens in a
--- child.  hint is not thread-safe; process-level isolation provides safety.
+-- | One long-lived worker child and its stdin/stdout pipes.
+data WorkerChild = WorkerChild
+  { wcIn   :: Handle
+  , wcOut  :: Handle
+  , wcProc :: ProcessHandle
+  }
+
+-- | Spawn a persistent worker child speaking the loop protocol on its
+-- stdin/stdout.  The child's stderr is inherited, as with single-shot
+-- workers, so diagnostics stay visible.
+spawnWorker :: FilePath -> FilePath -> IO WorkerChild
+spawnWorker exe target = do
+  (mIn, mOut, _, ph) <- createProcess (proc exe [target, "--run-mutant-workload-loop"])
+      { std_in = CreatePipe, std_out = CreatePipe, std_err = Inherit }
+  case (mIn, mOut) of
+    (Just hin, Just hout) -> do
+      hSetBuffering hin LineBuffering
+      hSetBuffering hout LineBuffering
+      return (WorkerChild hin hout ph)
+    _ -> do
+      _ <- try (waitForProcess ph) :: IO (Either SomeException ExitCode)
+      fail "worker: failed to create child pipes"
+
+-- | Close a child's stdin (the loop exits on EOF) and reap it.  Best-effort:
+-- cleanup must never replace a real result with a cleanup error.
+reapWorker :: WorkerChild -> IO ()
+reapWorker c = do
+  _ <- try (hClose (wcIn c)) :: IO (Either IOException ())
+  _ <- try (terminateProcess (wcProc c)) :: IO (Either SomeException ())
+  _ <- try (waitForProcess (wcProc c)) :: IO (Either SomeException ExitCode)
+  _ <- try (hClose (wcOut c)) :: IO (Either IOException ())
+  return ()
+
+-- | Read ack lines from a worker until the @ok@ line.  Debug chatter on the
+-- child's stdout (e.g. @MuDEBUG@ traces) is skipped, never mistaken for an ack.
+readAck :: Handle -> IO ()
+readAck hout = do
+  line <- hGetLine hout
+  unless (line == "ok") (readAck hout)
+
+-- | Run mutant evaluation using a pool of N persistent worker subprocesses.
+-- Each child receives, per mutant, a @workloadPath resultPath@ line on its
+-- stdin, evaluates the transported 'Workload' (the parent's already-selected
+-- mutant plus the effective settings), writes its 'MutantSummary' to the
+-- result file and acks on stdout.  No candidate generation happens in a
+-- child.  hint is not thread-safe; process-level isolation provides safety,
+-- and the pool amortises process boot across mutants.  A child that dies or
+-- closes its pipe degrades that mutant to the usual @worker:@ 'MSumError'
+-- classification and is replaced lazily by the next acquire.  The parent
+-- never evaluates mutants itself, so it never loads hint.
 runWithWorkers :: Int -> WorkloadBase -> [Mutant] -> (MutantSummary -> IO ()) -> IO (MAnalysisSummary, [MutantSummary])
 runWithWorkers numWorkers wbase mutants callback = do
   exe    <- getExecutablePath
   tmpDir <- getTemporaryDirectory
-  sem    <- newQSem numWorkers
-  resultVars <- forM mutants $ \mutant -> do
-    var <- newEmptyMVar
-    _ <- forkIO $ do
-      waitQSem sem
-      result <- evalOneWorker exe tmpDir wbase mutant
-      callback result
-      putMVar var result
-      signalQSem sem
-    return var
-  summaries <- mapM takeMVar resultVars
-  return (summaryFromMutantSummaries summaries, summaries)
+  let n = max 1 numWorkers
+  registry <- newIORef []
+  pool <- newMVar []
+  let spawn = do
+        child <- spawnWorker exe (wbTarget wbase)
+        atomicModifyIORef' registry (\cs -> (child:cs, ()))
+        return child
+      acquire = do
+        mChild <- modifyMVar pool $ \idle -> case idle of
+          (c:rest) -> return (rest, Just c)
+          []       -> return ([], Nothing)
+        case mChild of
+          Just c  -> return c
+          Nothing -> spawn
+      release c = modifyMVar_ pool (\idle -> return (c:idle))
+      shutdown = do
+        children <- readIORef registry
+        forM_ children reapWorker
+      evalPooled child mutant = do
+        let mid        = hash (_mutant mutant)
+            wlFile     = tmpDir ++ "/mucheck-workload-" ++ mid ++ ".json"
+            resultFile = tmpDir ++ "/mucheck-worker-" ++ mid ++ ".txt"
+            runIt = do
+              eWrite <- try (BL.writeFile wlFile (encodeWorkload (mutantWorkload wbase mutant)))
+                          :: IO (Either IOException ())
+              case eWrite of
+                Left ioerr -> return (MSumError mutant ("worker: workload write error: " ++ show ioerr) [], True)
+                Right () -> do
+                  eSend <- try (hPutStrLn (wcIn child) (wlFile ++ " " ++ resultFile) >> hFlush (wcIn child))
+                             :: IO (Either IOException ())
+                  case eSend of
+                    Left ioerr ->
+                      return (MSumError mutant ("worker: subprocess pipe closed: " ++ show ioerr) [], False)
+                    Right () -> do
+                      eAck <- try (readAck (wcOut child)) :: IO (Either IOException ())
+                      case eAck of
+                        Left ioerr ->
+                          return (MSumError mutant ("worker: subprocess died during evaluation: " ++ show ioerr) [], False)
+                        Right () -> do
+                          eContent <- try (BS.readFile resultFile) :: IO (Either IOException BS.ByteString)
+                          case eContent of
+                            Left ioerr ->
+                              return (MSumError mutant ("worker: read error: " ++ show (ioerr :: IOException)) [], False)
+                            Right content ->
+                              return (workerDeserialize mutant (BL.fromStrict content), True)
+        runIt `finally` (removeQuiet wlFile >> removeQuiet resultFile)
+      run = do
+        sem <- newQSem n
+        -- Pre-spawn the pool so the first mutants do not serialise on boot.
+        initial <- mapM (\_ -> spawn) [1 .. min n (length mutants)]
+        modifyMVar_ pool (\_ -> return initial)
+        resultVars <- forM mutants $ \mutant -> do
+          var <- newEmptyMVar
+          _ <- forkIO $ bracket_ (waitQSem sem) (signalQSem sem) $ do
+            child <- acquire
+            eResult <- try (evalPooled child mutant) :: IO (Either SomeException (MutantSummary, Bool))
+            (result, healthy) <- case eResult of
+              Left ex -> do
+                reapWorker child
+                return (MSumError mutant ("worker: evaluation error: " ++ show ex) [], False)
+              Right r -> return r
+            if healthy then release child else reapWorker child
+            callback result
+            putMVar var result
+          return var
+        summaries <- mapM takeMVar resultVars
+        return (summaryFromMutantSummaries summaries, summaries)
+  run `finally` shutdown
 
 -- | Evaluate a single mutant by spawning a fresh mutaskell subprocess with a
 -- workload document for it.
@@ -299,3 +403,29 @@ runWorkloadMode workloadPath mOut = do
     case mOut of
         Nothing -> return ()
         Just f  -> BL.writeFile f (workerSerialize summary)
+
+-- | Persistent worker-child entry point: read @workloadPath resultPath@
+-- lines from stdin until EOF, evaluate each transported workload exactly as
+-- the single-shot mode does, write its result file, and ack with an @ok@
+-- line on stdout (which the parent reads; any other stdout chatter is
+-- skipped by the parent).  Single-shot 'runWorkloadMode' is unchanged.
+runWorkloadLoopMode :: IO ()
+runWorkloadLoopMode = do
+    hSetBuffering stdout LineBuffering
+    loop
+  where
+    loop = do
+        eLine <- try (hGetLine stdin) :: IO (Either IOException String)
+        case eLine of
+            Left _ -> return ()
+            Right line -> case words line of
+                [workloadPath, resultPath] -> do
+                    eWl <- decodeWorkloadFile workloadPath
+                    summary <- case eWl of
+                        Left err -> return $ MSumError workloadErrorMutant err []
+                        Right wl -> evalWorkload wl
+                    BL.writeFile resultPath (workerSerialize summary)
+                    hPutStrLn stdout "ok"
+                    hFlush stdout
+                    loop
+                _ -> return ()
