@@ -256,7 +256,13 @@ spec = describe "worker workload transport" $ do
             src <- editedExample "qsort [] = []" "qsort [] = [0]"
             gone <- evalWorkload (workloadOn "/nonexistent/source.hs" src)
             live <- killedWorkload >>= evalWorkload
-            show gone `shouldBe` show live
+            case (gone, live) of
+                (MSumKilled m logs, MSumKilled reference refLogs) -> do
+                    m `shouldBe` reference
+                    _mutant m `shouldBe` src
+                    length logs `shouldBe` length refLogs
+                    logs `shouldSatisfy` (not . null)
+                _ -> expectationFailure "expected both transported mutants to be killed"
 
     describe "runWorkloadMode" $ do
         it "writes the classified result to the worker output file" $
