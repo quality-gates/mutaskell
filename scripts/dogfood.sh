@@ -12,6 +12,10 @@ if [[ -n "$scope_file" && "$scope_file" != /* ]]; then
   scope_file="$PWD/$scope_file"
 fi
 mkdir -p "$repo/.mutaskell"
+for stale in "$repo"/.mutaskell/dogfood.*; do
+  [[ -e "$stale" ]] || continue
+  rm -rf "$stale"
+done
 report=$(mktemp -d "$repo/.mutaskell/dogfood.XXXXXX")
 work=$(mktemp -d "${TMPDIR:-/tmp}/mutaskell-dogfood.XXXXXX")
 cleanup() {
