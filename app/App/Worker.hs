@@ -1,3 +1,4 @@
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
 -- | Subprocess-based parallel mutant evaluation.
 -- hint is not thread-safe; each worker is a separate process.
@@ -30,7 +31,7 @@ import Data.IORef (atomicModifyIORef', newIORef, readIORef)
 import System.Directory (getTemporaryDirectory, removeFile)
 import System.Environment (getExecutablePath)
 import System.Exit (ExitCode(..))
-import System.IO (BufferMode(..), Handle, hClose, hFlush, hGetLine, hPutStrLn, hSetBuffering, stdin, stdout)
+import System.IO (BufferMode(..), Handle, hClose, hFlush, hGetLine, hPutStrLn, hSetBuffering, stdout)
 import System.Process (CreateProcess(..), ProcessHandle, StdStream(..), createProcess, proc, terminateProcess, waitForProcess)
 import Trace.Hpc.Util (fromHpcPos)
 
@@ -105,12 +106,10 @@ runWithWorkers numWorkers wbase mutants callback = do
         atomicModifyIORef' registry (\cs -> (child:cs, ()))
         return child
       acquire = do
-        mChild <- modifyMVar pool $ \idle -> case idle of
+        mChild <- modifyMVar pool $ \case
           (c:rest) -> return (rest, Just c)
           []       -> return ([], Nothing)
-        case mChild of
-          Just c  -> return c
-          Nothing -> spawn
+        maybe spawn return mChild
       release c = modifyMVar_ pool (\idle -> return (c:idle))
       shutdown = do
         children <- readIORef registry
@@ -146,7 +145,7 @@ runWithWorkers numWorkers wbase mutants callback = do
       run = do
         sem <- newQSem n
         -- Pre-spawn the pool so the first mutants do not serialise on boot.
-        initial <- mapM (\_ -> spawn) [1 .. min n (length mutants)]
+        initial <- mapM (const spawn) [1 .. min n (length mutants)]
         modifyMVar_ pool (\_ -> return initial)
         resultVars <- forM mutants $ \mutant -> do
           var <- newEmptyMVar
@@ -415,7 +414,7 @@ runWorkloadLoopMode = do
     loop
   where
     loop = do
-        eLine <- try (hGetLine stdin) :: IO (Either IOException String)
+        eLine <- try getLine :: IO (Either IOException String)
         case eLine of
             Left _ -> return ()
             Right line -> case words line of
@@ -425,7 +424,7 @@ runWorkloadLoopMode = do
                         Left err -> return $ MSumError workloadErrorMutant err []
                         Right wl -> evalWorkload wl
                     BL.writeFile resultPath (workerSerialize summary)
-                    hPutStrLn stdout "ok"
+                    putStrLn "ok"
                     hFlush stdout
                     loop
                 _ -> return ()
