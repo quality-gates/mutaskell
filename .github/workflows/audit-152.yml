@@ -1,0 +1,48 @@
+name: Production audit for PR 152
+on:
+  push:
+    branches: [audit/pr-152-control]
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: fd6a2645584c3e498731904b29b4b2adc10d76f4
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Record candidate and production scope
+        run: |
+          git rev-parse HEAD
+          base=$(git merge-base origin/main HEAD)
+          echo "BASE=$base" >> "$GITHUB_ENV"
+          echo "$base"
+          git diff --name-only --diff-filter=ACMRT "$base" HEAD -- src app |
+            grep -E '\.lhs$|\.hs$' | LC_ALL=C sort | tee "$RUNNER_TEMP/scope"
+          test "$(wc -l < "$RUNNER_TEMP/scope")" -eq 9
+      - uses: haskell-actions/setup@v2
+        with:
+          ghc-version: '9.12.1'
+          cabal-version: '3.12.1.0'
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.cabal/store
+          key: ${{ runner.os }}-ghc-9.12.1-cabal-${{ hashFiles('mutaskell.cabal') }}
+      - name: Run unmodified production gate
+        run: bash scripts/dogfood.sh "$RUNNER_TEMP/scope" "$BASE"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: production-audit
+          include-hidden-files: true
+          path: |
+            .mutaskell/dogfood.*/sources.txt
+            .mutaskell/dogfood.*/completed.txt
+            .mutaskell/dogfood.*/counts.txt
+            .mutaskell/dogfood.*/mutation.log
+            .mutaskell/dogfood.*/generation.log
+            .mutaskell/dogfood.*/run-state/progress
+            .mutaskell/dogfood.*/run-state/survivors.txt
