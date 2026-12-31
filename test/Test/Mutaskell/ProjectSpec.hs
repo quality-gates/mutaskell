@@ -40,7 +40,7 @@ import Test.Hspec
 
 import qualified App.Orchestrator as Orchestrator
 import App.Orchestrator (stateDir)
-import App.Opts (Opts (..), defaultOpts)
+import App.Opts (Opts (..), defaultOpts, parseOpts)
 import qualified App.Project as Project
 import App.Project
     ( DiscoveryStats (..)
@@ -263,8 +263,61 @@ checkCancellation phase = withSystemTempDirectory "mutaskell-cancel" $ \tmp -> d
                     when (phase == ShardBuild) $
                         doesDirectoryExist (takeDirectory cwd) `shouldReturn` False
 
+checkAudit :: String -> String -> ExitCode -> (String -> Expectation) -> Expectation
+checkAudit cmd outcome expected check = withSystemTempDirectory "mutaskell-audit" $ \root -> do
+    makeProject root 1
+    writeFile (root </> "original") (sampleModule "M1")
+    writeFile (root </> "files") "M1.hs\n"
+    binary <- findMucheckBin
+    case binary of
+        Nothing -> pendingWith "build mutaskell before running CLI tests"
+        Just exe -> withCurrentDirectory root $ do
+            (ec, out, err) <- readProcessWithExitCode exe
+                [ ".", "--audit", "--only-files", "files", "--result-out", "counts"
+                , "--workers", "1", "--jobs", "1", "--timeout", "1"
+                , "--time-budget", "1800", "--max-mutants", "1", "--build-cmd", "true"
+                , "--test-cmd", "if cmp -s M1.hs original; then echo control >> runs; fi; " ++ cmd
+                ] ""
+            ec `shouldBe` expected
+            err `shouldContain` ("Audit baseline: " ++ outcome ++ " limit=1s elapsed=")
+            readFile' "runs" `shouldReturn` "control\n"
+            readFile' "M1.hs" `shouldReturn` sampleModule "M1"
+            when (expected /= ExitSuccess) $ do
+                out `shouldNotContain` "Project mutation summary"
+                doesFileExist "counts" `shouldReturn` False
+                doesFileExist (stateDir </> "progress") `shouldReturn` False
+            check err
+
 spec :: Spec
 spec = describe "runProject (serial)" $ do
+    describe "audit" $ do
+        it "rejects a slow unchanged suite before evaluating mutants" $
+            checkAudit "sleep 2" "TimedOut" (ExitFailure 3) $ \err ->
+                err `shouldNotContain` "FILE M1.hs"
+        it "reports a failing control separately from a timeout" $
+            checkAudit "exit 124" "Exited (ExitFailure 124)" (ExitFailure 3) $ \err ->
+                err `shouldNotContain` "TimedOut"
+        it "scores a fast passing suite" $
+            checkAudit "true" "Exited ExitSuccess" ExitSuccess $ \_ -> do
+                (_, alive, _, _) <- readCounts "counts"
+                alive `shouldSatisfy` (> 0)
+        it "counts a test failure on changed source as a kill" $
+            checkAudit "cmp -s M1.hs original" "Exited ExitSuccess" ExitSuccess $ \err -> do
+                err `shouldContain` "Killed"
+                err `shouldNotContain` "TimedOut"
+                (killed, _, _, _) <- readCounts "counts"
+                killed `shouldSatisfy` (> 0)
+        it "identifies the timed-out mutant and leaves the file pending" $
+            checkAudit "cmp -s M1.hs original || sleep 2" "Exited ExitSuccess" (ExitFailure 3) $ \err -> do
+                err `shouldContain` "Audit mutant: M1.hs #1 TimedOut"
+                err `shouldNotContain` "Killed"
+        it "rejects unsupported modes and missing or invalid deadlines" $
+            forM_ [[], ["--timeout", "0"], ["--timeout", "-1"],
+                   ["--timeout", "1", "--jobs", "2"], ["--timeout", "1", "--dry-run"]] $ \args ->
+                case parseOpts ("." : "--audit" : args) of
+                    Left msg -> msg `shouldContain` "--audit requires"
+                    Right _ -> expectationFailure ("accepted " ++ show args)
+
     describe "project cancellation" $ do
         it "stops the baseline build and its descendants on SIGTERM" $
             checkCancellation BaselineBuild
@@ -315,6 +368,8 @@ spec = describe "runProject (serial)" $ do
                 (try (runProjectRestoring opts) :: IO (Either ExitCode ()))
             result `shouldBe` Right ()
             out `shouldContain` "Baseline OK."
+            (killed, _, _, _) <- readCounts (root </> "result.txt")
+            killed `shouldSatisfy` (> 0)
 
     it "passes test arguments to the project test command" $
         withSystemTempDirectory "mutaskell-proj" $ \root -> do
