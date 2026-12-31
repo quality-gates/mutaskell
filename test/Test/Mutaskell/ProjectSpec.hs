@@ -282,7 +282,12 @@ checkDeadline cmd auditOutcome expected check = withSystemTempDirectory "mutaske
             ec `shouldBe` expected
             case auditOutcome of
                 Nothing -> out `shouldContain` "Baseline OK."
-                Just outcome -> err `shouldContain` ("Audit baseline: " ++ outcome ++ " limit=1s elapsed=")
+                Just outcome -> do
+                    let prefix = "Audit baseline: " ++ outcome ++ " limit=1s elapsed="
+                    case [t | line <- lines err, Just t <- [stripPrefix prefix line]] of
+                        [t] | [(seconds, "s")] <- reads t ->
+                            (seconds :: Double) `shouldSatisfy` (>= if outcome == "TimedOut" then 1 else 0)
+                        _ -> expectationFailure err
             readFile' "runs" `shouldReturn` "control\n"
             readFile' "M1.hs" `shouldReturn` sampleModule "M1"
             when (expected /= ExitSuccess) $ do
@@ -319,7 +324,8 @@ spec = describe "runProject (serial)" $ do
                 err `shouldNotContain` "Killed"
         it "rejects unsupported modes and missing or invalid deadlines" $
             forM_ [[], ["--timeout", "0"], ["--timeout", "-1"],
-                   ["--timeout", "1", "--jobs", "2"], ["--timeout", "1", "--dry-run"]] $ \args ->
+                   ["--timeout", "1", "--jobs", "2"], ["--timeout", "1", "--workers", "2"],
+                   ["--timeout", "1", "--exec"], ["--timeout", "1", "--dry-run"]] $ \args ->
                 case parseOpts ("." : "--audit" : args) of
                     Left msg -> msg `shouldContain` "--audit requires"
                     Right _ -> expectationFailure ("accepted " ++ show args)

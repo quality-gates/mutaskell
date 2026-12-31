@@ -37,6 +37,8 @@ module App.Orchestrator
     , Outcome (..)
     , evaluateFile
     , classify
+    , CmdResult (..)
+    , runCmdTimeoutAware
     , runCmd
     , restore
     , summarise
@@ -156,7 +158,7 @@ runOrchestrator opts = do
 
     -- The original is restored after every mutant and, crucially, in `finally`
     -- so an exception or Ctrl-C cannot leave the working tree mutated.
-    results <- evaluateFile file buildCmd testCmd mtimeout Nothing file origSrc mutants
+    results <- evaluateFile False buildCmd testCmd mtimeout Nothing file origSrc mutants
         `finally` restore file origSrc
 
     let msum = summarise results
@@ -165,12 +167,11 @@ runOrchestrator opts = do
     applyExitPolicy opts msum
 
 -- | Evaluate every mutant for one file in turn, restoring the original after
--- each one.  @label@ prefixes the per-mutant progress line (the file path, when
--- driven by the project walker).  If a @deadline@ is supplied and passes, the
+-- each one.  If a @deadline@ is supplied and passes, the
 -- remaining mutants are left unevaluated and only those done so far returned —
 -- this is how the wall-clock budget (AC 15) is honoured mid-file.
 evaluateFile
-    :: String            -- ^ progress label (e.g. the file path)
+    :: Bool              -- ^ abort the audit on a test timeout
     -> String            -- ^ build command
     -> String            -- ^ test command
     -> Maybe Int         -- ^ per-mutant test timeout (microseconds)
@@ -179,7 +180,7 @@ evaluateFile
     -> String            -- ^ original source (restored after each mutant)
     -> [Mutant]
     -> IO [(Mutant, Outcome)]
-evaluateFile label buildCmd testCmd mtimeout deadline file origSrc mutants =
+evaluateFile audit buildCmd testCmd mtimeout deadline file origSrc mutants =
     go (zip [1 :: Int ..] mutants)
   where
     n = length mutants
@@ -193,10 +194,12 @@ evaluateFile label buildCmd testCmd mtimeout deadline file origSrc mutants =
                 ((m, outcome) :) <$> go rest
     runOne i m = do
         writeFile file (_mutant m)
-        outcome <- classify buildCmd testCmd mtimeout
+        let timedOut = abort 3 $ "Audit mutant: " ++ file ++ " #" ++ show i ++ " TimedOut"
+            classifyOne = if audit then classifyWithTimeout timedOut else classify
+        outcome <- classifyOne buildCmd testCmd mtimeout
             `finally` restore file origSrc
         hPutStrLn stderr $
-            "[" ++ show i ++ "/" ++ show n ++ "] " ++ label ++ "  "
+            "[" ++ show i ++ "/" ++ show n ++ "] " ++ file ++ "  "
             ++ padTo 16 (showMuVar (_mtype m)) ++ "  " ++ show outcome
         return outcome
 
@@ -207,19 +210,23 @@ pastDeadline (Just dl) = (> dl) <$> getCurrentTime
 
 -- | Build, then (if it builds) test, mapping toolchain results to outcomes.
 classify :: String -> String -> Maybe Int -> IO Outcome
-classify buildCmd testCmd mtimeout = do
+classify = classifyWithTimeout (return Killed)
+
+classifyWithTimeout :: IO Outcome -> String -> String -> Maybe Int -> IO Outcome
+classifyWithTimeout onTimeout buildCmd testCmd mtimeout = do
     bc <- runCmd Nothing buildCmd
     if bc /= ExitSuccess
         then return Skipped
         else do
             tc <- runCmdTimeoutAware mtimeout testCmd
-            return $ case tc of
-                TimedOut       -> Killed
-                Exited ExitSuccess -> Alive
-                Exited _       -> Killed
+            case tc of
+                TimedOut -> onTimeout
+                Exited ExitSuccess -> return Alive
+                Exited _ -> return Killed
 
 -- | Result of a command that may have been killed for exceeding its timeout.
 data CmdResult = Exited ExitCode | TimedOut
+    deriving Show
 
 -- | Run a shell command, returning its exit code (no timeout distinction).
 runCmd :: Maybe Int -> String -> IO ExitCode

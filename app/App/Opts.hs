@@ -80,6 +80,7 @@ data Opts = Opts
   , optResultOut    :: Maybe FilePath
   , optReuseSession :: Bool
   , optRunMutantWorkloadLoop :: Bool
+  , optAudit        :: Bool
   } deriving (Eq, Show)
 
 -- | Default options: no flags set, no file.
@@ -134,6 +135,7 @@ defaultOpts = Opts
   , optResultOut    = Nothing
   , optReuseSession = False
   , optRunMutantWorkloadLoop = False
+  , optAudit        = False
   }
 
 -- | Append test arguments after the shell command's option separator.
@@ -449,6 +451,7 @@ optsParser base = Opts
           ( long "run-mutant-workload-loop"
           <> help "Persistent worker-child loop: read 'workloadPath resultPath' lines from stdin until EOF"
           <> internal )
+    <*> flag (optAudit base) True (long "audit" <> internal)
 
 -- | 'ParserInfo' wrapping 'optsParser'.  Use with 'execParser' in 'Main' or
 -- 'execParserPure' in tests.
@@ -503,9 +506,16 @@ missingCoverageForMinCoveredMsi =
 -- | Post-parse validation: reject mutually exclusive flag combinations.
 validateOpts :: Opts -> Either String Opts
 validateOpts opts
+  | optAudit opts && (optFile opts /= "." || optDryRun opts || optExec opts
+                      || optJobs opts /= 1 || optWorkers opts /= 1)
+  = Left "--audit requires project scoring on . with --jobs 1 and --workers 1"
+  | optAudit opts && not (maybe False validSeconds (optTimeout opts))
+  = Left "--audit requires a positive --timeout in seconds"
   | not (null (optEnable opts)) && not (null (optDisable opts))
   = Left "Cannot use --enable and --disable together; use one or the other"
   | isJust (optMinCoveredMsi opts) && null (optTix opts) && not (optCoverage opts)
   = Left missingCoverageForMinCoveredMsi
   | otherwise
   = Right opts
+  where
+    validSeconds n = n > 0 && n <= maxBound `div` 1000000

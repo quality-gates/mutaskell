@@ -115,7 +115,7 @@ while IFS= read -r source; do
 done < "$report/sources.txt"
 
 set +e
-"$work/dogfood-runner" . --config "$work/dogfood-config.yaml" \
+"$work/dogfood-runner" . --audit --config "$work/dogfood-config.yaml" \
   "${diff_args[@]}" \
   --only-files "$report/sources.txt" --result-out "$report/counts.txt" \
   --workers 1 --jobs 1 --timeout "$mutant_timeout" --time-budget "$project_budget" \

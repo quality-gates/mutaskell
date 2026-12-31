@@ -46,7 +46,7 @@ module App.Project
 import Control.Exception
     ( SomeAsyncException, SomeException, bracketOnError, evaluate, finally
     , fromException, mask_, tryJust )
-import Control.Monad (filterM, foldM, forM, unless, when)
+import Control.Monad (filterM, foldM, forM, forM_, unless, when)
 import Data.Char (toLower)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import qualified Data.IntMap.Strict as IntMap
@@ -54,7 +54,9 @@ import Data.List (dropWhileEnd, isInfixOf, isPrefixOf, isSuffixOf, nub)
 import qualified Data.Set as Set
 import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Time.Clock (UTCTime, addUTCTime, getCurrentTime)
+import GHC.Clock (getMonotonicTimeNSec)
 import System.Timeout (timeout)
+import Text.Printf (printf)
 import Text.Read (readMaybe)
 import System.Directory
     ( canonicalizePath
@@ -79,10 +81,12 @@ import App.Exit (applyExitPolicy)
 import App.Filter (checkGitDiff, prepareOperatorFilter)
 import App.Opts (Opts (..), appendTestArgs, missingCoverageForMinCoveredMsi)
 import App.Orchestrator
-    ( Outcome (..)
+    ( CmdResult (..)
+    , Outcome (..)
     , evaluateFile
     , execLog
     , runCmd
+    , runCmdTimeoutAware
     , restore
     , stateDir
     , summarise
@@ -169,8 +173,7 @@ runSerial opts = do
             b0 <- runCmd Nothing buildCmd
             when (b0 /= ExitSuccess) $ baselineBuildFailed buildCmd
             putStrLn "Baseline: running the test suite on unmodified project..."
-            t0 <- runCmd Nothing testCmd
-            when (t0 /= ExitSuccess) $ baselineTestFailed testCmd
+            runBaselineTests (if optAudit opts then mtimeout else Nothing) testCmd
             putStrLn "Baseline OK.\n"
 
             -- Budget state shared across files.
@@ -194,6 +197,19 @@ runSerial opts = do
             let allDone = completedAll && null (dropCompleted doneAfter files)
             when (allDone && isNothing (optOnlyFiles opts)) clearProgress
             applyExitPolicy opts msum
+
+runBaselineTests :: Maybe Int -> String -> IO ()
+runBaselineTests limit cmd = do
+    start <- getMonotonicTimeNSec
+    result <- runCmdTimeoutAware limit cmd
+    end <- getMonotonicTimeNSec
+    forM_ limit $ \us ->
+        hPutStrLn stderr $ printf "Audit baseline: %s limit=%ds elapsed=%.3fs"
+            (show result) (us `div` 1000000) (fromIntegral (end - start) / 1e9 :: Double)
+    case result of
+        Exited ExitSuccess -> return ()
+        Exited _ -> baselineTestFailed cmd
+        TimedOut -> exitWith (ExitFailure 3)
 
 -- | Walk pending files, folding each file's strict summary into the project
 -- total and honouring the budget.  A file's full results are released once its
@@ -250,6 +266,7 @@ processFile opts buildCmd testCmd mtimeout deadline coverage budgetRef file = do
     e <- tryFile (processFile' opts buildCmd testCmd mtimeout deadline coverage budgetRef file)
     case e of
         Right fsum -> return fsum
+        Left ex | optAudit opts, Just code <- fromException ex -> exitWith code
         Left ex -> do
             hPutStrLn stderr $ "SKIP " ++ file ++ ": " ++ show ex
             recordDone file
@@ -284,7 +301,7 @@ processFile' opts buildCmd testCmd mtimeout deadline coverage budgetRef file = d
                 else do
                     hPutStrLn stderr $ "FILE " ++ file ++ ": "
                         ++ show (length sampled) ++ " mutant(s)"
-                    rs <- evaluateFile file buildCmd testCmd mtimeout deadline
+                    rs <- evaluateFile (optAudit opts) buildCmd testCmd mtimeout deadline
                             file origSrc sampled
                         `finally` restore file origSrc
                     modifyIORef' budgetRef (subtract (length rs))
