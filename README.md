@@ -81,6 +81,14 @@ copy and writes build logs, mutation results, and completion evidence beneath
 audit. The next run removes the previous report marked `.managed`. Only one
 audit can run per checkout. If a hard kill leaves `.mutaskell/.dogfood-lock`,
 check that no audit is running before removing the empty lock directory.
+
+The unchanged suite must pass within the same time limit as each mutant.
+If the suite times out on unchanged code or on a mutant, the audit stops
+without a score. Check `mutation.log` in the report for the baseline timing
+and any timeout. If the unchanged suite needs more than the local 30 seconds,
+run the audit on an isolated GitHub Actions runner. Ordinary project runs
+still give the baseline unlimited time and count mutant timeouts as kills.
+
 This is a manual audit; automated PR dogfooding is planned as a
 diff-aware workflow. See
 [Coding standards](CODING_STANDARDS.md#production-mutation-gate) for the required
