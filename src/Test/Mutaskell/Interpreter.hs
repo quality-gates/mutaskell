@@ -13,12 +13,13 @@ module Test.Mutaskell.Interpreter
     , MutantSummary (..)
     , isSkippedSummary
     , findPkgEnvArgs
+    , resolveMutantDir
     , mutantPaths
+    , withMutantDirectory
     , parentDir
     ) where
 
 import Control.Exception (IOException, try)
-import Control.Monad (when)
 import Control.Monad.Trans (liftIO)
 import Data.Char (isAlphaNum)
 import Data.Either (lefts, partitionEithers, rights)
@@ -27,9 +28,9 @@ import Data.Maybe (isNothing)
 import Data.Typeable
 import qualified Language.Haskell.Interpreter as I
 import qualified Language.Haskell.Interpreter.Unsafe as IU
-import System.Directory (createDirectoryIfMissing, getCurrentDirectory, listDirectory, removeDirectoryRecursive)
+import System.Directory (createDirectoryIfMissing, getCurrentDirectory, listDirectory)
 import System.Environment (withArgs)
-import System.IO.Temp (getCanonicalTemporaryDirectory)
+import System.IO.Temp (getCanonicalTemporaryDirectory, withTempDirectory)
 import System.Timeout (timeout)
 
 import Test.Mutaskell.AnalysisSummary
@@ -95,9 +96,10 @@ evaluateMutants ::
     IO (MAnalysisSummary, [MutantSummary])
 evaluateMutants _numWorkers mtimeout keepDir extraArgs mcallback m mutants tests = do
     mutantDir <- resolveMutantDir keepDir
+    pkgEnvArgs <- findPkgEnvArgs
     let doDelete = isNothing keepDir
         evalOne mutant = do
-            result  <- evalMutant mtimeout doDelete mutantDir extraArgs tests mutant
+            result  <- evalMutantWithPkgEnv pkgEnvArgs mtimeout doDelete mutantDir extraArgs tests mutant
             let summary = summarizeResults m tests (mutant, result)
             case mcallback of
                 Nothing -> return ()
@@ -114,6 +116,14 @@ evaluateMutants _numWorkers mtimeout keepDir extraArgs mcallback m mutants tests
 resolveMutantDir :: Maybe FilePath -> IO FilePath
 resolveMutantDir (Just dir) = createDirectoryIfMissing True dir >> return dir
 resolveMutantDir Nothing    = getCanonicalTemporaryDirectory
+
+-- | Isolate temporary runs even when workers evaluate identical source.
+-- Retained mutants keep their stable paths under the requested directory.
+withMutantDirectory :: Bool -> FilePath -> (FilePath -> IO a) -> IO a
+withMutantDirectory True root use = do
+    createDirectoryIfMissing True root
+    withTempDirectory root "mutaskell" use
+withMutantDirectory False root use = use root
 
 -- | Extract the module name from the first line of a Haskell source string.
 -- Returns @\"Main\"@ if no @module@ declaration is found.
@@ -192,20 +202,39 @@ evalMutant ::
     Mutant ->
     -- | Returns the result of test runs
     IO [InterpreterOutput t]
-evalMutant mtimeout doDelete mutantDir extraArgs tests mutant@Mutant{..} = do
-    let (hashDir, mutantFile, logF) = mutantPaths mutantDir mutant
+evalMutant mtimeout doDelete mutantDir extraArgs tests mutant = do
+    pkgEnvArgs <- findPkgEnvArgs
+    evalMutantWithPkgEnv pkgEnvArgs mtimeout doDelete mutantDir extraArgs tests mutant
 
-    say mutantFile
-
-    createDirectoryIfMissing True (parentDir mutantFile)
-    writeResult <- try (writeFile mutantFile _mutant) :: IO (Either IOException ())
-    result <- case writeResult of
-        Left err -> return [Io{_io = Left (I.UnknownError ("write error: " ++ show err)), _ioLog = ""}]
-        Right () -> stopFast (evalTest mtimeout extraArgs mutantFile logF) tests
-    when doDelete $ do
-        _ <- try (removeDirectoryRecursive hashDir) :: IO (Either IOException ())
-        return ()
-    return result
+-- | 'evalMutant' with package-environment arguments computed once for the
+-- whole run.
+evalMutantWithPkgEnv ::
+    (Typeable t, Summarizable t) =>
+    -- | Package-environment arguments for hint sessions
+    [String] ->
+    -- | Optional timeout
+    Maybe Int ->
+    -- | Whether to delete the mutant file after evaluation
+    Bool ->
+    -- | Directory to write the mutant file into
+    FilePath ->
+    -- | Extra arguments forwarded to every test invocation
+    [String] ->
+    -- | The tests to be used
+    [TestStr] ->
+    -- | Mutant being tested
+    Mutant ->
+    -- | Returns the result of test runs
+    IO [InterpreterOutput t]
+evalMutantWithPkgEnv pkgEnvArgs mtimeout doDelete mutantDir extraArgs tests mutant@Mutant{..} =
+    withMutantDirectory doDelete mutantDir $ \dir -> do
+        let (_, mutantFile, logF) = mutantPaths dir mutant
+        say mutantFile
+        createDirectoryIfMissing True (parentDir mutantFile)
+        writeResult <- try (writeFile mutantFile _mutant) :: IO (Either IOException ())
+        case writeResult of
+            Left err -> return [Io{_io = Left (I.UnknownError ("write error: " ++ show err)), _ioLog = ""}]
+            Right () -> stopFast (evalTestWithPkgEnv pkgEnvArgs mtimeout extraArgs mutantFile logF) tests
 
 {- | Stop mutant runs at the first sign of problems (invalid mutants or test
 failure).
@@ -256,13 +285,35 @@ evalTest ::
     -- | Returns the output of given test run
     IO (InterpreterOutput a)
 evalTest mtimeout extraArgs mutantFile logF test = do
+    pkgEnvArgs <- findPkgEnvArgs
+    evalTestWithPkgEnv pkgEnvArgs mtimeout extraArgs mutantFile logF test
+
+-- | 'evalTest' with package-environment arguments computed once for the
+-- whole run.
+evalTestWithPkgEnv ::
+    (Typeable a, Summarizable a) =>
+    -- | Package-environment arguments for hint sessions
+    [String] ->
+    -- | Optional timeout in microseconds
+    Maybe Int ->
+    -- | Extra arguments forwarded to the test via @withArgs@
+    [String] ->
+    -- | The mutant _file_ that we have to evaluate (_not_ the content)
+    String ->
+    -- | The file where we will write the stdout and stderr during the run.
+    String ->
+    -- | The test to be run
+    TestStr ->
+    -- | Returns the output of given test run
+    IO (InterpreterOutput a)
+evalTestWithPkgEnv pkgEnvArgs mtimeout extraArgs mutantFile logF test = do
     -- On GHC 9.8+ the GHC API does not automatically read the
     -- .ghc.environment.* file written by `cabal build
     -- --write-ghc-environment-files=always`.  Detect the file in the current
     -- working directory and pass it explicitly via `-package-env` so that
     -- hint can find packages registered only in the local package database
     -- (e.g. the MuCheck library itself when the test suite runs it inline).
-    pkgEnvArgs <- findPkgEnvArgs
+    -- Callers that evaluate many tests pass arguments computed once per run.
     let runAction = withArgs extraArgs $ catchOutput logF $
                         IU.unsafeRunInterpreterWithArgs pkgEnvArgs (evalMethod mutantFile test)
     mval <- case mtimeout of

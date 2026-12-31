@@ -11,18 +11,16 @@
 -- file written by @cabal build --write-ghc-environment-files=always@.
 module Test.Mutaskell.IntegrationSpec where
 
-import Control.Exception (bracket)
 import Control.Monad (unless, when)
 import Data.List (isPrefixOf)
 import Data.Time.Clock (getCurrentTime)
 import System.Directory
-    (createDirectoryIfMissing, doesFileExist, getCurrentDirectory, listDirectory, removeFile,
+    (copyFile, createDirectoryIfMissing, getCurrentDirectory, listDirectory,
      withCurrentDirectory)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Hspec
 import Trace.Hpc.Mix (BoxLabel (ExpBox), Mix (..), mixCreate)
-import Trace.Hpc.Tix (TixModule (..))
 import Trace.Hpc.Util (toHpcPos)
 
 import Test.Mutaskell (mucheck)
@@ -93,13 +91,14 @@ spec = describe "integration" $ do
         withSystemTempDirectory "mutaskell-tix-covered" $ \tmpDir -> do
             let tixPath = tmpDir </> "all-uncovered.tix"
                 mixName = "Examples.AssertCheckTest"
-                mixPath = ".hpc" </> mixName ++ ".mix"
             -- A tix whose single tick is uncovered, paired with a synthetic
             -- mix entry spanning the whole module, marks every mutant's span
             -- as uncovered while still carrying coverage data.
             writeFile tixPath "Tix [TixModule \"Examples.AssertCheckTest\" 0 1 [0]]"
-            withCurrentDirectory projDir $
-                bracket (installSyntheticMix mixName) (restoreSyntheticMix mixName) $ \_ -> do
+            withCurrentDirectory tmpDir $ do
+                    createDirectoryIfMissing True "Examples"
+                    copyFile (projDir </> "Examples/AssertCheckTest.hs") "Examples/AssertCheckTest.hs"
+                    installSyntheticMix mixName
                     result <- mucheck (AssertCheckRun "Examples/AssertCheckTest.hs") tixPath
                     egen <- genMutants "Examples/AssertCheckTest.hs" tixPath
                     case (result, egen) of
@@ -116,23 +115,9 @@ spec = describe "integration" $ do
                             null filtered `shouldBe` True
                             _maNumMutants summary `shouldBe` 0
   where
-    -- | Overwrite (and remember) the module's .mix with a synthetic entry
-    -- spanning the whole file, so the exact coverage path is exercised without
-    -- running hpc.  'restoreSyntheticMix' puts any pre-existing file back.
     installSyntheticMix mixName = do
         now <- getCurrentTime
         createDirectoryIfMissing True ".hpc"
-        previous <- doesFileExist mixPath >>= \exists ->
-            if exists then Just <$> readFile mixPath else return Nothing
         mixCreate ".hpc" mixName
             (Mix "Examples/AssertCheckTest.hs" now 0 1
                 [(toHpcPos (1, 1, 45, 1), ExpBox False)])
-        return previous
-      where
-        mixPath = ".hpc" </> mixName ++ ".mix"
-
-    restoreSyntheticMix mixName previous = case previous of
-        Just contents -> writeFile mixPath contents
-        Nothing       -> removeFile mixPath
-      where
-        mixPath = ".hpc" </> mixName ++ ".mix"

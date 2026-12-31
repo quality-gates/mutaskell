@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.0]
+  * Fixed: the production audit stops without a score if the unchanged suite or a mutant times out (#153).
+  * Added: `--reuse-session` (config key `reuse_session`, default off) loads each mutant once for independent tests (#149). AssertCheck can report a timeout as an interpreter error instead of a test failure.
+  * Perf: `--workers` now uses a persistent pool of long-lived worker subprocesses instead of spawning a fresh process per mutant; a dead worker degrades that mutant to the usual `worker:` error classification and is replaced (#150). Package-environment discovery (`findPkgEnvArgs`) is computed once per run instead of per test (#145).
+  * Fixed: handle SIGINT and SIGTERM during cleanup of mutant files, worker files and project copies (#146, #151). A hard kill can still leave files behind.
+  * Changed: project and `--exec` runs clear the previous survivor report (#147). Save dogfood evidence before the next audit replaces the managed report (#148).
+
 ## [0.8.58]
   * Fixed: `--git-diff-base REF` now stops with exit code 2 and `Error: git diff failed for base ref 'REF'` when `git diff` fails. Before, a missing, mistyped, or unfetched REF made mutaskell mutate every file and line and exit 0 (#130).
 

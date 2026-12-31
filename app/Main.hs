@@ -28,13 +28,13 @@ import App.Output
     , writeJsonLogger
     , writeUpdateBaseline
     )
-import App.Worker (runWithWorkers, runWorkloadMode, workerSerialize, WorkloadBase(..))
+import App.Worker (runWithWorkers, runWorkloadLoopMode, runWorkloadMode, workerSerialize, WorkloadBase(..))
 
-import Control.Concurrent (forkIO, killThread, threadDelay)
-import Control.Exception (IOException, try)
+import Control.Concurrent (forkIO, killThread, myThreadId, threadDelay, throwTo)
+import Control.Exception (Exception(..), IOException, asyncExceptionFromException, asyncExceptionToException, handle, try)
 import Control.Monad (unless, when)
 import qualified Data.ByteString.Lazy as BL
-import Data.IORef (modifyIORef', newIORef, readIORef)
+import Data.IORef (atomicModifyIORef', newIORef, readIORef)
 import Data.Maybe (fromMaybe, isJust)
 import Data.List (group, isSuffixOf, isPrefixOf, sort, sortBy)
 import Options.Applicative (execParser)
@@ -46,11 +46,13 @@ import System.Exit (ExitCode(..), exitSuccess, exitWith)
 import System.FilePath ((</>))
 import System.IO (BufferMode (..), hFlush, hPutStr, hPutStrLn, hSetBuffering, stderr, stdout)
 import System.IO.Temp (withSystemTempDirectory)
+import System.Posix.Signals (Handler(..), installHandler, sigINT, sigTERM)
 
 import Test.Mutaskell (sampler)
 import Test.Mutaskell.AnalysisSummary (MAnalysisSummary(..))
 import Test.Mutaskell.Config (Config(..), defaultConfig, showMuVar)
 import Test.Mutaskell.Interpreter (MutantSummary(..), evalTest, evaluateMutants)
+import Test.Mutaskell.Interpreter.ReusedSession (SessionPolicy(..), evaluateMutantsWithPolicy)
 import Test.Mutaskell.Mutation
     ( genMutants, genMutantsFromAST, genSampledMutants, getASTFromFile
     , getASTFromStr, getAllTests )
@@ -69,8 +71,33 @@ findTixFile = do
       []    -> Nothing
 
 
+-- | Raised in the main thread when SIGINT or SIGTERM arrives. The payload
+-- is the exit code for that signal. Throwing it unwinds the run through the
+-- cleanup paths that guard mutant and worker temporary files.
+newtype Interrupted = Interrupted Int deriving Show
+
+instance Exception Interrupted where
+  toException = asyncExceptionToException
+  fromException = asyncExceptionFromException
+
+-- | Install handlers that throw 'Interrupted' into the main thread. Each
+-- handler acts once. A second signal uses the default action and stops the
+-- process while cleanup from the first signal is still running.
+installInterruptHandlers :: IO ()
+installInterruptHandlers = do
+  mainTid <- myThreadId
+  let interrupt code = CatchOnce (throwTo mainTid (Interrupted code))
+  _ <- installHandler sigINT (interrupt 130) Nothing
+  _ <- installHandler sigTERM (interrupt 143) Nothing
+  return ()
+
 main :: IO ()
 main = do
+  installInterruptHandlers
+  handle (\(Interrupted code) -> exitWith (ExitFailure code)) runMain
+
+runMain :: IO ()
+runMain = do
   hSetBuffering stdout LineBuffering
   args <- getArgs
   let configPath = extractConfigArg args
@@ -113,6 +140,9 @@ traceGeneration what = do
 
 runOptsFile :: Opts -> IO ()
 runOptsFile opts
+  | optRunMutantWorkloadLoop opts = do
+      runWorkloadLoopMode
+      exitSuccess
   -- Worker child mode: the parent hands us a workload document holding the
   -- mutant it already selected, so we evaluate it directly.  No candidate
   -- generation, test discovery or timeout calibration happens here.
@@ -195,7 +225,8 @@ runOptsFile opts
         timeoutUs <- resolveTimeout opts (optFile opts) modFile testNames
         let total = length finalMutants
         progressRef <- newIORef (0 :: Int, 0 :: Int, 0 :: Int, 0 :: Int)
-        let progressCallback ms = modifyIORef' progressRef $ \(k,a,e,sk) -> case ms of
+        let progressCallback ms = atomicModifyIORef' progressRef $ \counts -> (advance ms counts, ())
+            advance ms (k,a,e,sk) = case ms of
               MSumKilled  _ _   -> (k+1, a,   e,   sk)
               MSumAlive   _ _   -> (k,   a+1, e,   sk)
               MSumError   {}    -> (k,   a,   e+1, sk)
@@ -227,9 +258,12 @@ runOptsFile opts
                     , wbTimeout     = timeoutUs
                     , wbKeepMutants = optKeepMutants opts
                     , wbTestArgs    = optTestArgs opts
+                    , wbReuseSession = optReuseSession opts
                     }
               runWithWorkers (optWorkers opts) wbase finalMutants progressCallback
-            else evaluateMutants 1 timeoutUs (optKeepMutants opts) (optTestArgs opts) mcallback modFile finalMutants (tests testNames)
+            else if optReuseSession opts
+              then evaluateMutantsWithPolicy LoadOncePerMutant 1 timeoutUs (optKeepMutants opts) (optTestArgs opts) mcallback modFile finalMutants (tests testNames)
+              else evaluateMutants 1 timeoutUs (optKeepMutants opts) (optTestArgs opts) mcallback modFile finalMutants (tests testNames)
         case mtid of
           Nothing  -> return ()
           Just tid -> do

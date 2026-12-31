@@ -12,16 +12,51 @@ if [[ -n "$scope_file" && "$scope_file" != /* ]]; then
   scope_file="$PWD/$scope_file"
 fi
 mkdir -p "$repo/.mutaskell"
-report=$(mktemp -d "$repo/.mutaskell/dogfood.XXXXXX")
-work=$(mktemp -d "${TMPDIR:-/tmp}/mutaskell-dogfood.XXXXXX")
+lock_dir="$repo/.mutaskell/.dogfood-lock"
+report=
+work=
 cleanup() {
-  if [[ -d "$work/.mutaskell" ]]; then
-    cp -R "$work/.mutaskell" "$report/run-state"
+  local status=$?
+  trap '' INT TERM
+  set +e
+  if [[ -n "$report" && -n "$work" && -d "$work/.mutaskell" ]]; then
+    cp -R "$work/.mutaskell" "$report/run-state" || status=1
   fi
-  rm -rf "$work"
-  echo "Dogfood evidence: $report"
+  if [[ -n "$work" ]]; then
+    rm -rf "$work" || status=1
+  fi
+  rmdir "$lock_dir" || status=1
+  if [[ -n "$report" ]]; then
+    echo "Dogfood evidence: $report"
+  fi
+  exit "$status"
 }
+trap '' INT TERM
+if ! mkdir "$lock_dir" 2>/dev/null; then
+  echo "Cannot acquire dogfood lock: $lock_dir. Check for an active run." >&2
+  exit 1
+fi
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# The manifest can belong to the previous report. Save it outside the rsync tree.
+if [[ -n "$scope_file" ]]; then
+  if [[ ! -f "$scope_file" ]]; then
+    echo "Source manifest not found: $scope_file" >&2
+    exit 2
+  fi
+fi
+report=$(mktemp -d "$repo/.mutaskell/dogfood.XXXXXX")
+if [[ -n "$scope_file" ]]; then
+  LC_ALL=C sort -u "$scope_file" > "$report/sources.txt"
+fi
+touch "$report/.managed"
+for stale in "$repo"/.mutaskell/dogfood.??????; do
+  [[ "$stale" != "$report" && ! -L "$stale" && -f "$stale/.managed" ]] || continue
+  rm -rf "$stale"
+done
+work=$(mktemp -d "${TMPDIR:-/tmp}/mutaskell-dogfood.XXXXXX")
 
 # Each run gets fresh progress and a private source tree.
 rsync -a --exclude='.git' --exclude='dist-newstyle' --exclude='.stack-work' \
@@ -40,13 +75,7 @@ if [[ -n "$diff_base" ]]; then
   diff_args=(--git-diff-base "$diff_base" --git-diff-lines)
 fi
 cd "$work"
-if [[ -n "$scope_file" ]]; then
-  if [[ ! -f "$scope_file" ]]; then
-    echo "Source manifest not found: $scope_file" >&2
-    exit 2
-  fi
-  LC_ALL=C sort -u "$scope_file" > "$report/sources.txt"
-else
+if [[ -z "$scope_file" ]]; then
   find src app -type f \( -name '*.hs' -o -name '*.lhs' \) | LC_ALL=C sort > "$report/sources.txt"
 fi
 if [[ ! -s "$report/sources.txt" ]]; then
@@ -86,7 +115,7 @@ while IFS= read -r source; do
 done < "$report/sources.txt"
 
 set +e
-"$work/dogfood-runner" . --config "$work/dogfood-config.yaml" \
+"$work/dogfood-runner" . --audit --config "$work/dogfood-config.yaml" \
   "${diff_args[@]}" \
   --only-files "$report/sources.txt" --result-out "$report/counts.txt" \
   --workers 1 --jobs 1 --timeout "$mutant_timeout" --time-budget "$project_budget" \

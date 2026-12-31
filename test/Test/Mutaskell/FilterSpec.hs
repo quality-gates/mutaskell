@@ -1,10 +1,10 @@
 -- | Filter stages applied to generated mutants before sampling.
 module Test.Mutaskell.FilterSpec where
 
-import Control.Exception (bracket, try)
+import Control.Exception (IOException, bracket, try)
 import Data.List (isInfixOf)
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
-import System.Directory (createDirectoryIfMissing, withCurrentDirectory)
+import System.Directory (createDirectoryIfMissing, removeFile, withCurrentDirectory)
 import System.Exit (ExitCode (..))
 import System.IO (IOMode (..), hClose, hFlush, stderr, withFile)
 import System.IO.Temp (emptySystemTempFile, withSystemTempDirectory)
@@ -56,16 +56,21 @@ mOther = mkMutant srcB (MutateOther "remove-not") 5
 allMs :: [Mutant]
 allMs = [mA, mB, mC, mFn, mOther]
 
+removeQuietly :: FilePath -> IO ()
+removeQuietly path = do
+    _ <- try (removeFile path) :: IO (Either IOException ())
+    return ()
+
 captureStderr :: IO a -> IO (a, String)
-captureStderr action = do
-    path <- emptySystemTempFile "mutaskell-stderr"
-    r <- withFile path WriteMode $ \h ->
-        bracket (redirectStderr h) restoreStderr $ \_ -> do
-            x <- action
-            hFlush stderr
-            return x
-    s <- readFile path
-    length s `seq` return (r, s)
+captureStderr action =
+    bracket (emptySystemTempFile "mutaskell-stderr") removeQuietly $ \path -> do
+        r <- withFile path WriteMode $ \h ->
+            bracket (redirectStderr h) restoreStderr $ \_ -> do
+                x <- action
+                hFlush stderr
+                return x
+        s <- readFile path
+        length s `seq` return (r, s)
   where
     redirectStderr h = do
         old <- hDuplicate stderr

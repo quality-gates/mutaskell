@@ -77,7 +77,19 @@ suppression; names may end in `*` for a prefix match, so `other:*` matches all
 Run `bash scripts/dogfood.sh` to mutation-test the production Haskell in `src/`
 and `app/` against the real Cabal test suite. The script works in a private
 copy and writes build logs, mutation results, and completion evidence beneath
-`.mutaskell/`. This is a manual audit; automated PR dogfooding is planned as a
+`.mutaskell/`. Save the evidence with your review before starting another
+audit. The next run removes the previous report marked `.managed`. Only one
+audit can run per checkout. If a hard kill leaves `.mutaskell/.dogfood-lock`,
+check that no audit is running before removing the empty lock directory.
+
+The unchanged suite must pass within the same time limit as each mutant.
+If the suite times out on unchanged code or on a mutant, the audit stops
+without a score. Check `mutation.log` in the report for the baseline timing
+and any timeout. If the unchanged suite needs more than the local 30 seconds,
+run the audit on an isolated GitHub Actions runner. Ordinary project runs
+still give the baseline unlimited time and count mutant timeouts as kills.
+
+This is a manual audit; automated PR dogfooding is planned as a
 diff-aware workflow. See
 [Coding standards](CODING_STANDARDS.md#production-mutation-gate) for the required
 score, metric choice, and rules for accepting a run.
@@ -668,7 +680,8 @@ mutaskell supports several CLI flags for configuring mutation runs and output:
 *   `--debug`: Print raw interpreter diagnostics and mutant type during a run.
 *   `--no-diffs`: Suppress the per-mutant unified diff output.
 *   `--output-statuses CHARS`: Filter terminal output to specific result types (`k`, `a`, `e`, `s`).
-*   `--workers N`: Evaluate mutants concurrently using N subprocess workers (default: 1). Uses process-level parallelism to keep hint evaluations isolated.
+*   `--workers N`: With N greater than one, reuse N subprocesses to evaluate mutants concurrently. Each process runs its own hint interpreter. The default is serial evaluation.
+*   `--reuse-session` (config: `reuse_session: true`, default off): Load each mutant once and run its tests in order in one hint session. Use this only when tests are independent: imported modules can retain state between tests. With AssertCheck's `withCheck`, a timeout can count as an interpreter error instead of a test failure. Keep the default fresh session per test if you rely on that distinction.
 *   `--timeout N`: Kill mutant evaluation after N seconds.
 *   `--timeout-coefficient N`: Set per-mutant timeout to N × measured baseline test-suite runtime.
 *   `--logger-github FILE`: Write GitHub Actions `::warning` annotations for escaped mutants to FILE.
@@ -762,8 +775,9 @@ In project mode mutaskell:
     an interrupted run skips finished work on re-run; `.mutaskell/progress` is
     cleared when a run completes all files so the next run starts fresh. Delete
     `.mutaskell/` to force a fully fresh run if an interrupted run should not be
-    resumed; surviving mutants are written to `.mutaskell/survivors.txt` with a
-    before/after line diff;
+    resumed. Each run clears `.mutaskell/survivors.txt` and writes a before/after
+    diff for each survivor it finds. Save the report before resuming if you need
+    the results for files that already finished;
 *   ends with a single **project-level score**.
 
 All run-state (progress, survivor report, build/test log) lives under a single

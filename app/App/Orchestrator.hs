@@ -37,6 +37,8 @@ module App.Orchestrator
     , Outcome (..)
     , evaluateFile
     , classify
+    , CmdResult (..)
+    , runCmdTimeoutAware
     , runCmd
     , restore
     , summarise
@@ -46,7 +48,7 @@ module App.Orchestrator
     , firstDiff
     ) where
 
-import Control.Exception (SomeException, evaluate, finally, try)
+import Control.Exception (catch, evaluate, finally, mask, onException)
 import Control.Monad (unless, when)
 import Data.List (find)
 import Data.Maybe (fromMaybe)
@@ -54,11 +56,12 @@ import Data.Time.Clock (UTCTime, getCurrentTime)
 import System.Directory (createDirectoryIfMissing)
 import System.Exit (ExitCode (..), exitSuccess, exitWith)
 import System.IO (hPutStrLn, readFile', stderr)
+import System.IO.Error (isDoesNotExistError)
+import System.Posix.Signals (sigKILL, signalProcessGroup)
 import System.Process
     ( createProcess
-    , interruptProcessGroupOf
+    , getPid
     , shell
-    , terminateProcess
     , waitForProcess
     , create_group
     )
@@ -104,6 +107,9 @@ runOrchestrator opts = do
         mtimeout = fmap (* 1000000) (optTimeout opts)
 
     createDirectoryIfMissing True stateDir
+    -- Every run starts from an empty survivor report, even one that exits
+    -- before evaluating any mutant (baseline failure, no mutants).
+    writeFile (stateDir ++ "/survivors.txt") ""
 
     -- Strict read: we are about to overwrite this file repeatedly, so we must
     -- not hold a lazy read handle open against it.
@@ -152,7 +158,7 @@ runOrchestrator opts = do
 
     -- The original is restored after every mutant and, crucially, in `finally`
     -- so an exception or Ctrl-C cannot leave the working tree mutated.
-    results <- evaluateFile file buildCmd testCmd mtimeout Nothing file origSrc mutants
+    results <- evaluateFile False buildCmd testCmd mtimeout Nothing file origSrc mutants
         `finally` restore file origSrc
 
     let msum = summarise results
@@ -161,12 +167,11 @@ runOrchestrator opts = do
     applyExitPolicy opts msum
 
 -- | Evaluate every mutant for one file in turn, restoring the original after
--- each one.  @label@ prefixes the per-mutant progress line (the file path, when
--- driven by the project walker).  If a @deadline@ is supplied and passes, the
+-- each one.  If a @deadline@ is supplied and passes, the
 -- remaining mutants are left unevaluated and only those done so far returned —
 -- this is how the wall-clock budget (AC 15) is honoured mid-file.
 evaluateFile
-    :: String            -- ^ progress label (e.g. the file path)
+    :: Bool              -- ^ abort the audit on a test timeout
     -> String            -- ^ build command
     -> String            -- ^ test command
     -> Maybe Int         -- ^ per-mutant test timeout (microseconds)
@@ -175,7 +180,7 @@ evaluateFile
     -> String            -- ^ original source (restored after each mutant)
     -> [Mutant]
     -> IO [(Mutant, Outcome)]
-evaluateFile label buildCmd testCmd mtimeout deadline file origSrc mutants =
+evaluateFile audit buildCmd testCmd mtimeout deadline file origSrc mutants =
     go (zip [1 :: Int ..] mutants)
   where
     n = length mutants
@@ -189,10 +194,12 @@ evaluateFile label buildCmd testCmd mtimeout deadline file origSrc mutants =
                 ((m, outcome) :) <$> go rest
     runOne i m = do
         writeFile file (_mutant m)
-        outcome <- classify buildCmd testCmd mtimeout
+        let timedOut = abort 3 $ "Audit mutant: " ++ file ++ " #" ++ show i ++ " TimedOut"
+            classifyOne = if audit then classifyWithTimeout timedOut else classify
+        outcome <- classifyOne buildCmd testCmd mtimeout
             `finally` restore file origSrc
         hPutStrLn stderr $
-            "[" ++ show i ++ "/" ++ show n ++ "] " ++ label ++ "  "
+            "[" ++ show i ++ "/" ++ show n ++ "] " ++ file ++ "  "
             ++ padTo 16 (showMuVar (_mtype m)) ++ "  " ++ show outcome
         return outcome
 
@@ -203,19 +210,23 @@ pastDeadline (Just dl) = (> dl) <$> getCurrentTime
 
 -- | Build, then (if it builds) test, mapping toolchain results to outcomes.
 classify :: String -> String -> Maybe Int -> IO Outcome
-classify buildCmd testCmd mtimeout = do
+classify = classifyWithTimeout (return Killed)
+
+classifyWithTimeout :: IO Outcome -> String -> String -> Maybe Int -> IO Outcome
+classifyWithTimeout onTimeout buildCmd testCmd mtimeout = do
     bc <- runCmd Nothing buildCmd
     if bc /= ExitSuccess
         then return Skipped
         else do
             tc <- runCmdTimeoutAware mtimeout testCmd
-            return $ case tc of
-                TimedOut       -> Killed
-                Exited ExitSuccess -> Alive
-                Exited _       -> Killed
+            case tc of
+                TimedOut -> onTimeout
+                Exited ExitSuccess -> return Alive
+                Exited _ -> return Killed
 
 -- | Result of a command that may have been killed for exceeding its timeout.
 data CmdResult = Exited ExitCode | TimedOut
+    deriving Show
 
 -- | Run a shell command, returning its exit code (no timeout distinction).
 runCmd :: Maybe Int -> String -> IO ExitCode
@@ -228,23 +239,22 @@ runCmd mt cmd = do
 -- | Run a shell command in its own process group, killing the whole group if it
 -- exceeds the timeout (so cabal/ghc children do not linger).
 runCmdTimeoutAware :: Maybe Int -> String -> IO CmdResult
-runCmdTimeoutAware mt cmd = do
+runCmdTimeoutAware mt cmd = mask $ \unmask -> do
     -- Redirect the command's output to a log file via the shell.  We must not
     -- use CreatePipe here without draining it: cabal/ghc produce enough output
     -- to fill the pipe buffer and deadlock the child.
     let wrapped = "( " ++ cmd ++ " ) > " ++ execLog ++ " 2>&1"
     (_, _, _, ph) <- createProcess (shell wrapped) { create_group = True }
-    case mt of
-        Nothing -> Exited <$> waitForProcess ph
-        Just us -> do
-            m <- timeout us (waitForProcess ph)
-            case m of
-                Just ec -> return (Exited ec)
-                Nothing -> do
-                    _ <- (try (interruptProcessGroupOf ph) :: IO (Either SomeException ()))
-                    terminateProcess ph
-                    _ <- waitForProcess ph
-                    return TimedOut
+    let stop = do
+            pid <- getPid ph
+            let killGroup pg = signalProcessGroup sigKILL pg `catch` \ex ->
+                    unless (isDoesNotExistError ex) (ioError ex)
+            mapM_ killGroup pid `finally` waitForProcess ph
+        wait = timeout (fromMaybe (-1) mt) (waitForProcess ph)
+    result <- unmask wait `onException` stop
+    case result of
+        Just ec -> return (Exited ec)
+        Nothing -> stop >> return TimedOut
 
 -- | Restore the original file contents.
 restore :: FilePath -> String -> IO ()

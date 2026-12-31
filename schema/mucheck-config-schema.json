@@ -72,6 +72,10 @@
       "type": "integer",
       "minimum": 1,
       "description": "Number of parallel subprocess workers (default 1). Overridden by the --workers CLI flag."
+    },
+    "reuse_session": {
+      "type": "boolean",
+      "description": "Opt-in: load each mutant module once and run its tests in one hint session. Tests must be state-independent; do not combine with exception-catching runners. Overridden by --reuse-session."
     }
   }
 }

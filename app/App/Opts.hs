@@ -78,6 +78,9 @@ data Opts = Opts
   , optJobs         :: Int
   , optOnlyFiles    :: Maybe FilePath
   , optResultOut    :: Maybe FilePath
+  , optReuseSession :: Bool
+  , optRunMutantWorkloadLoop :: Bool
+  , optAudit        :: Bool
   } deriving (Eq, Show)
 
 -- | Default options: no flags set, no file.
@@ -130,6 +133,9 @@ defaultOpts = Opts
   , optJobs         = 1
   , optOnlyFiles    = Nothing
   , optResultOut    = Nothing
+  , optReuseSession = False
+  , optRunMutantWorkloadLoop = False
+  , optAudit        = False
   }
 
 -- | Append test arguments after the shell command's option separator.
@@ -149,7 +155,7 @@ knownYamlKeys =
   , "max_mutants", "json_output", "html_output"
   , "disable_mutators", "enable_mutators"
   , "ignore_source_lines", "skip_without_test"
-  , "exclude_dirs", "workers"
+  , "exclude_dirs", "workers", "reuse_session"
   ]
 
 -- | Typed representation of the @.mucheck.yaml@ config file.
@@ -168,6 +174,7 @@ data YamlConfig = YamlConfig
   , ycSkipWithoutTest   :: Maybe Bool
   , ycExcludeDirs       :: Maybe [String]
   , ycWorkers           :: Maybe Int
+  , ycReuseSession      :: Maybe Bool
   }
 
 instance FromJSON YamlConfig where
@@ -191,6 +198,7 @@ instance FromJSON YamlConfig where
                     <*> obj .:? "skip_without_test"
                     <*> obj .:? "exclude_dirs"
                     <*> obj .:? "workers"
+                    <*> obj .:? "reuse_session"
 
 -- | Apply a parsed 'YamlConfig' to an 'Opts' record.
 -- Config values fill in defaults; CLI flags (applied later) override these.
@@ -210,6 +218,7 @@ applyYamlConfigRecord cfg opts = opts
     , optSkipWithoutTest = fromMaybe (optSkipWithoutTest opts) (ycSkipWithoutTest cfg)
     , optExcludeDirs    = optExcludeDirs opts    ++ fromMaybe [] (ycExcludeDirs cfg)
     , optWorkers        = fromMaybe (optWorkers opts) (ycWorkers cfg)
+    , optReuseSession   = fromMaybe (optReuseSession opts) (ycReuseSession cfg)
     }
 
 -- | Load config and return either an error string or an 'Opts' transformer.
@@ -435,6 +444,14 @@ optsParser base = Opts
           ( long "result-out" <> metavar "FILE"
           <> value (optResultOut base)
           <> internal )
+    <*> flag (optReuseSession base) True
+          ( long "reuse-session"
+          <> help "Opt-in: load mutant module once per mutant and run its tests in one hint session (tests must be state-independent; do not combine with exception-catching runners)" )
+    <*> flag (optRunMutantWorkloadLoop base) True
+          ( long "run-mutant-workload-loop"
+          <> help "Persistent worker-child loop: read 'workloadPath resultPath' lines from stdin until EOF"
+          <> internal )
+    <*> flag (optAudit base) True (long "audit" <> internal)
 
 -- | 'ParserInfo' wrapping 'optsParser'.  Use with 'execParser' in 'Main' or
 -- 'execParserPure' in tests.
@@ -489,9 +506,16 @@ missingCoverageForMinCoveredMsi =
 -- | Post-parse validation: reject mutually exclusive flag combinations.
 validateOpts :: Opts -> Either String Opts
 validateOpts opts
+  | optAudit opts && (optFile opts /= "." || optDryRun opts || optExec opts
+                      || optJobs opts /= 1 || optWorkers opts /= 1)
+  = Left "--audit requires project scoring on . with --jobs 1 and --workers 1"
+  | optAudit opts && not (maybe False validSeconds (optTimeout opts))
+  = Left "--audit requires a positive --timeout in seconds"
   | not (null (optEnable opts)) && not (null (optDisable opts))
   = Left "Cannot use --enable and --disable together; use one or the other"
   | isJust (optMinCoveredMsi opts) && null (optTix opts) && not (optCoverage opts)
   = Left missingCoverageForMinCoveredMsi
   | otherwise
   = Right opts
+  where
+    validSeconds n = n > 0 && n <= maxBound `div` 1000000
