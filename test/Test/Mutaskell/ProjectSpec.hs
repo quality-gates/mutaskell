@@ -302,6 +302,13 @@ checkAudit cmd outcome = checkDeadline cmd (Just outcome)
 spec :: Spec
 spec = describe "runProject (serial)" $ do
     describe "audit" $ do
+        it "accepts the largest representable deadline only for the project root" $ do
+            let limit = (maxBound :: Int) `div` 1000000
+                audit target seconds = parseOpts [target, "--audit", "--timeout", show seconds]
+            fmap optTimeout (audit "." limit) `shouldBe` Right (Just limit)
+            audit "." (limit + 1) `shouldSatisfy` either (isInfixOf "--timeout") (const False)
+            audit "src" limit `shouldSatisfy` either (isInfixOf "project scoring") (const False)
+
         it "rejects a slow unchanged suite before evaluating mutants" $
             checkAudit "sleep 2" "TimedOut" (ExitFailure 3) $ \err ->
                 err `shouldNotContain` "FILE M1.hs"
@@ -314,6 +321,7 @@ spec = describe "runProject (serial)" $ do
                 alive `shouldSatisfy` (> 0)
         it "counts a test failure on changed source as a kill" $
             checkAudit "cmp -s M1.hs original" "Exited ExitSuccess" ExitSuccess $ \err -> do
+                err `shouldContain` "[1/1] M1.hs  "
                 err `shouldContain` "Killed"
                 err `shouldNotContain` "TimedOut"
                 (killed, _, _, _) <- readCounts "counts"
@@ -385,16 +393,21 @@ spec = describe "runProject (serial)" $ do
                 (try (runProjectRestoring opts) :: IO (Either ExitCode ()))
             result `shouldBe` Right ()
 
-    it "passes test arguments through the project worker command" $
+    it "runs the project worker with local Cabal settings but without Git or build state" $
         withSystemTempDirectory "mutaskell-proj" $ \root -> do
             makeProject root 1
+            writeFile (root </> "cabal.project.local") "tests: True\n"
+            forM_ [".git", "dist-newstyle", ".stack-work", ".mutants"] $ \dir ->
+                createDirectoryIfMissing True (root </> dir)
             bin <- findMucheckBin
             case bin of
                 Nothing -> pendingWith "mutaskell binary not built (run cabal build all)"
                 Just exe -> do
                     let args =
                             [ root
-                            , "--build-cmd", "true"
+                            , "--build-cmd", "grep -q 'tests: True' cabal.project.local && "
+                                ++ "test ! -e .git && test ! -e dist-newstyle && "
+                                ++ "test ! -e .stack-work && test ! -e .mutants"
                             , "--test-cmd", testArgsCheckCmd
                             , "--test-args", "space value"
                             , "--test-args", "marker"
@@ -410,6 +423,22 @@ spec = describe "runProject (serial)" $ do
                     out `shouldContain` "parallel: 1 job(s)"
                     out `shouldContain` "Baseline OK."
                     (out ++ errOut) `shouldNotContain` "worker(s) failed"
+
+    it "counts a mutant-only timeout as a kill in ordinary --exec mode" $
+        withSystemTempDirectory "mutaskell-exec" $ \root -> do
+            makeProject root 1
+            writeFile (root </> "original") (sampleModule "M1")
+            binary <- findMucheckBin
+            case binary of
+                Nothing -> pendingWith "build mutaskell before running CLI tests"
+                Just exe -> withCurrentDirectory root $ do
+                    (ec, _, err) <- readProcessWithExitCode exe
+                        [ "M1.hs", "--exec", "--workers", "1", "--timeout", "1"
+                        , "--max-mutants", "1", "--build-cmd", "true"
+                        , "--test-cmd", "cmp -s M1.hs original || sleep 2" ] ""
+                    ec `shouldBe` ExitSuccess
+                    err `shouldContain` "Killed"
+                    readFile' "M1.hs" `shouldReturn` sampleModule "M1"
 
     it "passes test arguments to the orchestrator test command" $
         withSystemTempDirectory "mutaskell-orch" $ \root -> do
