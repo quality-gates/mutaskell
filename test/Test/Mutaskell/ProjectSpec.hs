@@ -263,8 +263,8 @@ checkCancellation phase = withSystemTempDirectory "mutaskell-cancel" $ \tmp -> d
                     when (phase == ShardBuild) $
                         doesDirectoryExist (takeDirectory cwd) `shouldReturn` False
 
-checkAudit :: String -> String -> ExitCode -> (String -> Expectation) -> Expectation
-checkAudit cmd outcome expected check = withSystemTempDirectory "mutaskell-audit" $ \root -> do
+checkDeadline :: String -> Maybe String -> ExitCode -> (String -> Expectation) -> Expectation
+checkDeadline cmd auditOutcome expected check = withSystemTempDirectory "mutaskell-audit" $ \root -> do
     makeProject root 1
     writeFile (root </> "original") (sampleModule "M1")
     writeFile (root </> "files") "M1.hs\n"
@@ -272,14 +272,17 @@ checkAudit cmd outcome expected check = withSystemTempDirectory "mutaskell-audit
     case binary of
         Nothing -> pendingWith "build mutaskell before running CLI tests"
         Just exe -> withCurrentDirectory root $ do
-            (ec, out, err) <- readProcessWithExitCode exe
-                [ ".", "--audit", "--only-files", "files", "--result-out", "counts"
-                , "--workers", "1", "--jobs", "1", "--timeout", "1"
-                , "--time-budget", "1800", "--max-mutants", "1", "--build-cmd", "true"
-                , "--test-cmd", "if cmp -s M1.hs original; then echo control >> runs; fi; " ++ cmd
-                ] ""
+            let args = maybe [] (const ["--audit"]) auditOutcome ++
+                    [ ".", "--only-files", "files", "--result-out", "counts"
+                    , "--workers", "1", "--jobs", "1", "--timeout", "1"
+                    , "--time-budget", "1800", "--max-mutants", "1", "--build-cmd", "true"
+                    , "--test-cmd", "if cmp -s M1.hs original; then echo control >> runs; fi; " ++ cmd
+                    ]
+            (ec, out, err) <- readProcessWithExitCode exe args ""
             ec `shouldBe` expected
-            err `shouldContain` ("Audit baseline: " ++ outcome ++ " limit=1s elapsed=")
+            case auditOutcome of
+                Nothing -> out `shouldContain` "Baseline OK."
+                Just outcome -> err `shouldContain` ("Audit baseline: " ++ outcome ++ " limit=1s elapsed=")
             readFile' "runs" `shouldReturn` "control\n"
             readFile' "M1.hs" `shouldReturn` sampleModule "M1"
             when (expected /= ExitSuccess) $ do
@@ -287,6 +290,9 @@ checkAudit cmd outcome expected check = withSystemTempDirectory "mutaskell-audit
                 doesFileExist "counts" `shouldReturn` False
                 doesFileExist (stateDir </> "progress") `shouldReturn` False
             check err
+
+checkAudit :: String -> String -> ExitCode -> (String -> Expectation) -> Expectation
+checkAudit cmd outcome = checkDeadline cmd (Just outcome)
 
 spec :: Spec
 spec = describe "runProject (serial)" $ do
@@ -353,22 +359,8 @@ spec = describe "runProject (serial)" $ do
             killed + alive + skipped `shouldBe` total
 
     it "does not apply the per-mutant timeout to the baseline test command" $
-        withSystemTempDirectory "mutaskell-proj" $ \root -> do
-            makeProject root 1
-            let opts = (projectOpts root (root </> "result.txt"))
-                    { optBuildCmd = Just "true"
-                    , optTestCmd = Just "sleep 2"
-                    , optMaxMutants = Just 1
-                    , optTimeout = Just 1
-                    , optWorkers = 1
-                    , optJobs = 1
-                    , optTimeBudget = Just 1800
-                    }
-            (result, out) <- catchOutputStr
-                (try (runProjectRestoring opts) :: IO (Either ExitCode ()))
-            result `shouldBe` Right ()
-            out `shouldContain` "Baseline OK."
-            (killed, _, _, _) <- readCounts (root </> "result.txt")
+        checkDeadline "sleep 2" Nothing ExitSuccess $ \_ -> do
+            (killed, _, _, _) <- readCounts "counts"
             killed `shouldSatisfy` (> 0)
 
     it "passes test arguments to the project test command" $
